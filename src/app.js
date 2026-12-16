@@ -8,7 +8,22 @@ const errorHandler = require('./middleware/errorHandler');
 function createApp({ authService } = {}) {
   const app = express();
   app.use(helmet());
-  app.use(cors());
+  const allowedOrigins = [
+    process.env.FRONTEND_URL,
+    process.env.ADMIN_URL,
+    'http://localhost:5173',
+    'http://localhost:5174',
+  ].filter(Boolean);
+  app.use(
+    cors({
+      origin(origin, callback) {
+        // Non-browser clients (tests, curl) have no Origin header.
+        if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+        return callback(new Error('Origin not allowed by CORS'));
+      },
+      credentials: true,
+    }),
+  );
   app.use(express.json());
   app.use('/health', healthRoutes);
   app.use('/api/auth', createAuthRoutes(authService));
