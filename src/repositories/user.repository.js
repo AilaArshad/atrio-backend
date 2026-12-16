@@ -1,0 +1,18 @@
+const User = require('../models/User');
+
+// Repository layer: services depend on this interface, tests inject a fake.
+function createMongooseUserRepository(model = User) {
+  return {
+    async findByEmail(email) {
+      return model.findOne({ email }).select('+passwordHash').lean();
+    },
+    async create(data) {
+      const doc = await model.create(data);
+      const obj = doc.toObject();
+      delete obj.passwordHash;
+      return obj;
+    },
+  };
+}
+
+module.exports = { createMongooseUserRepository };
