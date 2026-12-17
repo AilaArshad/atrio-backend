@@ -43,6 +43,15 @@ const userSchema = new mongoose.Schema(
     // Incremented on password reset so tokens issued before the reset are
     // rejected (all sessions signed out).
     tokenVersion: { type: Number, default: 0 },
+    // TOTP 2FA (S1-54), mandatory for super_admin/platform_support. The
+    // secret is stored only AES-256-GCM-encrypted (see totp.service.js);
+    // the pending secret holds an enrolment that has not been verified yet.
+    // Recovery codes are stored only as SHA-256 hashes, single-use.
+    totpEnabled: { type: Boolean, default: false },
+    totpSecretEncrypted: { type: String, default: null, select: false },
+    totpPendingSecretEncrypted: { type: String, default: null, select: false },
+    totpEnrolledAt: { type: Date, default: null },
+    recoveryCodeHashes: { type: [String], default: [], select: false },
     termsAcceptedAt: { type: Date, required: true },
     termsVersion: { type: String, required: true },
   },
