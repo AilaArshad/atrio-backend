@@ -8,6 +8,10 @@ const { createAuthService } = require('./services/auth.service');
 const { createMongooseUserRepository } = require('./repositories/user.repository');
 const { createMongooseSessionRepository } = require('./repositories/session.repository');
 const { createLoginAttemptService } = require('./services/loginAttempt.service');
+const { createAdminService } = require('./services/admin.service');
+const {
+  createMongooseSupportInviteRepository,
+} = require('./repositories/supportInvite.repository');
 const errorHandler = require('./middleware/errorHandler');
 
 function createApp({
@@ -16,6 +20,7 @@ function createApp({
   userRepository,
   sessionRepository,
   loginAttempts,
+  supportInviteRepository,
 } = {}) {
   const app = express();
   app.use(helmet());
@@ -54,16 +59,27 @@ function createApp({
       userRepository: repository,
       sessionRepository: sessions,
       loginAttempts: attempts,
+      supportInviteRepository: supportInviteRepository || createMongooseSupportInviteRepository(),
+    });
+  const admin =
+    adminService ||
+    createAdminService({
+      userRepository: repository,
+      authService: service,
+      loginAttempts: attempts,
     });
   app.use(
     '/api/auth',
-    createAuthRoutes(service, repository, sessions, { loginAttempts: attempts }),
+    createAuthRoutes(service, repository, sessions, {
+      loginAttempts: attempts,
+      adminService: admin,
+    }),
   );
   app.use(
     '/api/admin',
     createAdminRoutes({
       authService: service,
-      adminService,
+      adminService: admin,
       userRepository: repository,
       loginAttempts: attempts,
     }),

@@ -1,5 +1,10 @@
 const AppError = require('../utils/AppError');
-const { verifyAccessToken, isTokenVersionCurrent } = require('../services/token.service');
+const {
+  verifyAccessToken,
+  verifyEnrolmentToken,
+  isTokenVersionCurrent,
+} = require('../services/token.service');
+const { ADMIN_ROLES } = require('./requireRole');
 
 // Requires a valid Bearer <redacted> token whose tokenVersion still matches
 // the user record. A password reset increments tokenVersion, so every token
@@ -48,4 +53,44 @@ function createRequireAuth({ userRepository, verifyToken = verifyAccessToken, ve
 
 const requireAuth = createRequireAuth();
 
-module.exports = { createRequireAuth, requireAuth };
+// Guards the TOTP enrolment endpoints (admin + support aliases): accepts
+// only the short-lived enrolment token issued when an admin/support
+// account proved its password (or accepted an invite) but has not enrolled
+// mandatory 2FA yet. That token type is rejected by verifyAccessToken, so
+// it cannot call any other route; here it is verified explicitly, the
+// account is reloaded, and only admin roles may proceed.
+function createRequireEnrolmentAuth({ userRepository } = {}) {
+  return async function requireEnrolmentAuth(req, res, next) {
+    try {
+      const header =
+        (req.get ? req.get('authorization') : null) ||
+        (req.headers && req.headers.authorization) ||
+        '';
+      const match = /^Bearer\s+(.+)$/i.exec(String(header));
+      if (!match) throw new AppError(401, 'Authentication required', 'UNAUTHORIZED');
+      let payload;
+      try {
+        payload = verifyEnrolmentToken(match[1].trim());
+      } catch {
+        throw new AppError(401, 'Invalid or expired token', 'INVALID_TOKEN');
+      }
+      const user =
+        userRepository && userRepository.findById
+          ? await userRepository.findById(payload.sub)
+          : null;
+      if (!user || !isTokenVersionCurrent(payload, user)) {
+        throw new AppError(401, 'Invalid or expired token', 'INVALID_TOKEN');
+      }
+      if (!ADMIN_ROLES.includes(user.role)) {
+        throw new AppError(403, 'You do not have access to this resource', 'FORBIDDEN');
+      }
+      req.user = user;
+      req.auth = payload;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+module.exports = { createRequireAuth, requireAuth, createRequireEnrolmentAuth };

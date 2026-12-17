@@ -3,11 +3,20 @@ const { createAuthController } = require('../controllers/auth.controller');
 const { createAuthService } = require('../services/auth.service');
 const { createMongooseUserRepository } = require('../repositories/user.repository');
 const { createMongooseSessionRepository } = require('../repositories/session.repository');
-const { createRequireAuth } = require('../middleware/auth');
+const { createRequireAuth, createRequireEnrolmentAuth } = require('../middleware/auth');
+const { createAdminService } = require('../services/admin.service');
+const {
+  createMongooseSupportInviteRepository,
+} = require('../repositories/supportInvite.repository');
 const { createLoginAttemptService } = require('../services/loginAttempt.service');
 const { createLoginRateLimit } = require('../middleware/rateLimit');
 
-function createAuthRoutes(authService, userRepository, sessionRepository, { loginAttempts } = {}) {
+function createAuthRoutes(
+  authService,
+  userRepository,
+  sessionRepository,
+  { loginAttempts, adminService, supportInviteRepository } = {},
+) {
   // Prefer repositories explicitly passed in, then the ones an injected
   // auth service was built with (tests), then the Mongoose implementations
   // (production). This keeps requireAuth's tokenVersion check reading from
@@ -30,8 +39,16 @@ function createAuthRoutes(authService, userRepository, sessionRepository, { logi
       userRepository: repository,
       sessionRepository: sessions,
       loginAttempts: attempts,
+      supportInviteRepository: supportInviteRepository || createMongooseSupportInviteRepository(),
     });
-  const controller = createAuthController(service);
+  const admin =
+    adminService ||
+    createAdminService({
+      userRepository: repository,
+      authService: service,
+      loginAttempts: attempts,
+    });
+  const controller = createAuthController(service, admin);
   const requireAuth = createRequireAuth({ userRepository: repository });
   const router = express.Router();
   router.post('/register', controller.register);
@@ -46,6 +63,12 @@ function createAuthRoutes(authService, userRepository, sessionRepository, { logi
   router.get('/google/callback', controller.googleCallback);
   router.post('/forgot-password', controller.forgotPassword);
   router.post('/reset-password', controller.resetPassword);
+  // Platform support (S1-44..S1-47): invite accept + mandatory TOTP
+  // enrolment (aliases of the admin enrolment flow). No /support/register.
+  const requireEnrolmentAuth = createRequireEnrolmentAuth({ userRepository: repository });
+  router.post('/support/accept-invite', controller.acceptSupportInvite);
+  router.post('/support/2fa/enrol', requireEnrolmentAuth, controller.enrolSupportTotp);
+  router.post('/support/2fa/verify', requireEnrolmentAuth, controller.verifySupportTotp);
   router.get('/me', requireAuth, controller.me);
   return router;
 }
