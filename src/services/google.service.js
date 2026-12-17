@@ -8,7 +8,8 @@ const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo';
 const GOOGLE_SCOPES = 'openid email profile';
 
-// Google OAuth (RA-03, S1-19/S1-20). HTTP goes through an injectable fetch
+// Google OAuth (RA-03 registration S1-19/S1-20, RA-05 login S1-27..S1-29).
+// HTTP goes through an injectable fetch
 // implementation so tests mock Google; no live calls in tests.
 function createGoogleService({ fetchImpl, clientId, clientSecret, redirectUri } = {}) {
   const doFetch = fetchImpl || ((...args) => globalThis.fetch(...args));
@@ -26,15 +27,21 @@ function createGoogleService({ fetchImpl, clientId, clientSecret, redirectUri } 
     return cfg;
   }
 
-  // State carries the terms-acceptance flag from initiation to callback and
-  // is HMAC-signed when a secret is available, so it cannot be forged.
+  // State carries the terms-acceptance flag and the sign-in mode
+  // ('register' | 'login', RA-03/RA-05) from initiation to callback and
+  // is HMAC-signed when a secret is available, so neither can be forged
+  // or swapped on the callback.
   function signingSecret(cfg) {
     return process.env.JWT_ACCESS_SECRET || cfg.clientSecret || null;
   }
 
-  function encodeState(termsAccepted, cfg) {
+  function encodeState(termsAccepted, cfg, mode) {
     const payload = Buffer.from(
-      JSON.stringify({ termsAccepted: Boolean(termsAccepted), nonce: crypto.randomUUID() }),
+      JSON.stringify({
+        termsAccepted: Boolean(termsAccepted),
+        mode: mode === 'login' ? 'login' : 'register',
+        nonce: crypto.randomUUID(),
+      }),
     ).toString('base64url');
     const secret = signingSecret(cfg);
     if (!secret) return payload;
@@ -61,14 +68,14 @@ function createGoogleService({ fetchImpl, clientId, clientSecret, redirectUri } 
     }
   }
 
-  function getAuthorizationUrl({ termsAccepted } = {}) {
+  function getAuthorizationUrl({ termsAccepted, mode } = {}) {
     const cfg = requireConfig();
     const url = new URL(GOOGLE_AUTH_URL);
     url.searchParams.set('client_id', cfg.clientId);
     url.searchParams.set('redirect_uri', cfg.redirectUri);
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('scope', GOOGLE_SCOPES);
-    url.searchParams.set('state', encodeState(termsAccepted, cfg));
+    url.searchParams.set('state', encodeState(termsAccepted, cfg, mode));
     return url.toString();
   }
 

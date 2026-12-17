@@ -201,3 +201,111 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
     expect(repo.users.size).toBe(1);
   });
 });
+
+describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
+  async function loginState(app, extra = '') {
+    const start = await request(app).get(`/api/auth/google?mode=login${extra}`);
+    expect(start.status).toBe(302);
+    return new URL(start.headers.location).searchParams.get('state');
+  }
+
+  it('carries mode=login in the signed state; default mode is register', async () => {
+    const { app } = testApp();
+    const decode = (state) =>
+      JSON.parse(Buffer.from(state.split('.')[0], 'base64url').toString('utf8'));
+    expect(decode(await loginState(app)).mode).toBe('login');
+    const start = await request(app).get('/api/auth/google?termsAccepted=true');
+    const state = new URL(start.headers.location).searchParams.get('state');
+    expect(decode(state).mode).toBe('register');
+  });
+
+  it('rejects an unknown mode at initiation', async () => {
+    const { app } = testApp();
+    const res = await request(app).get('/api/auth/google?mode=signup');
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('signs in an already-linked Google account with the login session shape', async () => {
+    const { app, repo } = testApp();
+    await seedUser(repo, {
+      emailVerified: true,
+      googleId: 'google-sub-1',
+      authProvider: 'local+google',
+    });
+    const state = await loginState(app);
+    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    expect(res.status).toBe(200);
+    expect(res.body.user.email).toBe('merchant@example.com');
+    expect(res.body.accessToken).toBeTruthy();
+    expect(res.body.refreshToken).toBeTruthy();
+    expect(res.body.tokenType).toBe('Bearer');
+    expect(repo.users.size).toBe(1);
+  });
+
+  it('links and signs in a verified local account with the same verified email', async () => {
+    const { app, repo } = testApp();
+    await seedUser(repo, { emailVerified: true });
+    const state = await loginState(app);
+    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    expect(res.status).toBe(200);
+    expect(res.body.accessToken).toBeTruthy();
+    expect(res.body.user.authProvider).toBe('local+google');
+    expect(repo.users.get('merchant@example.com').googleId).toBe('google-sub-1');
+    expect(repo.users.size).toBe(1);
+  });
+
+  it('refuses an unlinked Google identity and creates no account, even with terms', async () => {
+    const { app, repo } = testApp();
+    const state = await loginState(app, '&termsAccepted=true');
+    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('GOOGLE_NOT_LINKED');
+    expect(res.body.error.message).toMatch(/register first/i);
+    expect(res.body.accessToken).toBeUndefined();
+    expect(repo.users.size).toBe(0);
+  });
+
+  it('refuses an unverified local account without merging or linking it', async () => {
+    const { app, repo } = testApp();
+    await seedUser(repo, { emailVerified: false });
+    const state = await loginState(app, '&termsAccepted=true');
+    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('GOOGLE_NOT_LINKED');
+    const stored = repo.users.get('merchant@example.com');
+    expect(stored.googleId).toBeUndefined();
+    expect(stored.authProvider).toBe('local');
+    expect(stored.emailVerified).toBe(false);
+    expect(repo.users.size).toBe(1);
+  });
+
+  it('refuses admin/support accounts in login mode (ADMIN_LOGIN_REQUIRED)', async () => {
+    for (const role of ['super_admin', 'platform_support']) {
+      const { app, repo } = testApp();
+      await seedUser(repo, {
+        role,
+        emailVerified: true,
+        googleId: 'google-sub-1',
+        authProvider: 'local+google',
+      });
+      const state = await loginState(app);
+      const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('ADMIN_LOGIN_REQUIRED');
+      expect(res.body.accessToken).toBeUndefined();
+    }
+  });
+
+  it('registration mode still creates a new account (explicit mode=register)', async () => {
+    const { app, repo } = testApp();
+    const start = await request(app).get('/api/auth/google?mode=register&termsAccepted=true');
+    expect(start.status).toBe(302);
+    const state = new URL(start.headers.location).searchParams.get('state');
+    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    expect(res.status).toBe(200);
+    expect(res.body.user.authProvider).toBe('google');
+    expect(repo.users.size).toBe(1);
+    expect(repo.users.get('merchant@example.com').googleId).toBe('google-sub-1');
+  });
+});

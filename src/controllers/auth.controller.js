@@ -100,6 +100,7 @@ function createAuthController(authService, adminService) {
     try {
       const url = authService.getGoogleAuthUrl({
         termsAccepted: parseTermsAccepted(req.query.termsAccepted),
+        mode: req.query.mode,
       });
       res.redirect(url);
     } catch (err) {

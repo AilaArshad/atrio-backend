@@ -148,12 +148,22 @@ Request: `{ email }`. Issuing a new link invalidates the previous one.
 - Always `200 { message }` with the same generic message, whether or not an
   unverified account exists for that email (no account-existence leak).
 
-## GET /api/auth/google (RA-03, S1-19)
+## GET /api/auth/google (RA-03 registration S1-19, RA-05 login S1-27)
 
-Starts Google sign-in/registration. Query: `?termsAccepted=true|false`
-(optional; pass `true` when the merchant has accepted the terms — required
-before a NEW account can be created in the callback). The flag is carried to
-the callback in the signed OAuth `state` parameter.
+Starts Google sign-in. Query:
+
+- `?mode=login` — Google **login** (RA-05). Only an already-linked Google
+  identity, or a Google verified email matching an existing **verified**
+  account, can sign in (see callback). Login never creates an account.
+- No `mode`, or `?mode=register` — Google **registration** (RA-03, the
+  original behaviour, unchanged). `?termsAccepted=true|false` (optional;
+  pass `true` when the merchant has accepted the terms — required before a
+  NEW account can be created in the callback; ignored in login mode).
+- Any other `mode` value: `400 VALIDATION_ERROR`.
+
+The mode and the terms flag are carried to the callback in the signed
+OAuth `state` parameter, so the callback cannot be switched between
+login and registration by editing its query string.
 
 - `302` redirect to the Google authorization URL
   (`https://accounts.google.com/o/oauth2/v2/auth`) with
@@ -163,39 +173,61 @@ the callback in the signed OAuth `state` parameter.
   callback only; env names only in `.env.example`).
 - `500 GOOGLE_NOT_CONFIGURED` — Google env vars missing.
 
-## GET /api/auth/google/callback (RA-03, S1-19/S1-20)
+## GET /api/auth/google/callback (RA-03 S1-19/S1-20, RA-05 S1-27..S1-29)
 
 Google redirects here with `?code=<code>&state=<state>`. The server exchanges
 the code for tokens at Google's token endpoint and fetches the profile
 (`sub`, `email`, `email_verified`, `name`) from Google's userinfo endpoint.
-Terms acceptance is read from the signed `state` issued by
-`GET /api/auth/google`; `?termsAccepted=true` on the callback is also
-accepted as an override.
+Mode and terms acceptance are read from the signed `state` issued by
+`GET /api/auth/google` (a callback with no state is treated as registration,
+as before modes existed); `?termsAccepted=true` on the callback is also
+accepted as an override in registration mode. There is no `mode` override
+on the callback.
 
-Linking rules (D-09):
+Linking rules (D-09), both modes:
 
 - Google email must be verified by Google (`email_verified: true`).
+- Already-linked `googleId`: that merchant is signed in.
 - Same verified email as an existing VERIFIED account: the Google identity
   (`googleId`) is linked to that account (`authProvider: "local+google"`)
   and the merchant is signed in.
-- Same email as an existing UNVERIFIED account: refused, never silently
-  merged — the merchant must verify that account first.
+- Same email as an existing UNVERIFIED account: never silently merged.
+- `super_admin` / `platform_support` accounts are always refused here
+  (`403 ADMIN_LOGIN_REQUIRED`) — admin sign-in is the mandatory-TOTP admin
+  login only; there is no Google path to an admin session.
+
+Registration mode only:
+
 - New verified Google email: a merchant account is created
   (`authProvider: "google"`, `emailVerified: true`, terms acceptance
   recorded with timestamp + version) ONLY if terms were accepted.
 
+Login mode only (RA-05):
+
+- No account is ever created, even if terms were accepted.
+- An unlinked Google identity — no account with that email, or only an
+  unverified account (which is left untouched: no link, no merge) — is
+  refused with `409 GOOGLE_NOT_LINKED` and a message directing the
+  merchant to register first (or verify the existing account and link
+  Google). `409` (conflict with the account's current unlinked state) is
+  used rather than `403` so clients can distinguish "register/link first"
+  from a permissions refusal such as `ADMIN_LOGIN_REQUIRED`.
+
 - `200 { user, accessToken, refreshToken, tokenType: "Bearer" }` — same
-  shape as login, for new, linked, and returning Google accounts. Like
-  login, a successful Google sign-in creates a server-side session; the
-  refresh token is opaque, session-bound, and rotates via
-  `POST /api/auth/refresh`.
+  shape as password login, for new, linked, and returning Google accounts
+  in either mode. Like login, a successful Google sign-in creates a
+  server-side session; the refresh token is opaque, session-bound, and
+  rotates via `POST /api/auth/refresh`.
   `user.authProvider` is `"local"`, `"google"`, or `"local+google"`.
-- `400 VALIDATION_ERROR` — missing `code`.
+- `400 VALIDATION_ERROR` — missing `code`, or unknown `mode` at initiation.
 - `400 INVALID_OAUTH_STATE` — state with an invalid signature.
-- `400 TERMS_REQUIRED` — new account but terms not accepted.
+- `400 TERMS_REQUIRED` — registration mode, new account, terms not accepted.
 - `403 GOOGLE_EMAIL_UNVERIFIED` — Google has not verified the email.
-- `409 ACCOUNT_EMAIL_UNVERIFIED` — unverified local account with this email;
-  no merge/link performed.
+- `403 ADMIN_LOGIN_REQUIRED` — admin/support account (either mode).
+- `409 GOOGLE_NOT_LINKED` — login mode, unlinked Google identity (no
+  account, or only an unverified one); no account created, no link made.
+- `409 ACCOUNT_EMAIL_UNVERIFIED` — registration mode, unverified local
+  account with this email; no merge/link performed.
 - `409 GOOGLE_ACCOUNT_CONFLICT` — account already linked to a different
   Google account.
 - `500 GOOGLE_NOT_CONFIGURED`, `502 GOOGLE_AUTH_FAILED` — Google token/
