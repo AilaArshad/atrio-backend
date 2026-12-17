@@ -13,6 +13,14 @@ function fakeRepository() {
     async findByEmail(email) {
       return users.get(email) || null;
     },
+    async findByVerificationTokenHash(hash) {
+      return [...users.values()].find((u) => u.emailVerificationTokenHash === hash) || null;
+    },
+    async update(id, data) {
+      const user = [...users.values()].find((u) => u._id === id);
+      if (user) Object.assign(user, data);
+      return user || null;
+    },
     async create(data) {
       const user = { _id: `user-${users.size + 1}`, ...data };
       users.set(data.email, user);

@@ -10,6 +10,8 @@ function createAuthRoutes(authService) {
   const router = express.Router();
   router.post('/register', controller.register);
   router.post('/login', controller.login);
+  router.get('/verify-email', controller.verifyEmail);
+  router.post('/resend-verification', controller.resendVerification);
   return router;
 }
 
