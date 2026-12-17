@@ -6,6 +6,9 @@ function createMongooseUserRepository(model = User) {
     async findByEmail(email) {
       return model.findOne({ email }).select('+passwordHash +emailVerificationTokenHash').lean();
     },
+    async findByGoogleId(googleId) {
+      return model.findOne({ googleId }).lean();
+    },
     async findByVerificationTokenHash(hash) {
       return model
         .findOne({ emailVerificationTokenHash: hash })

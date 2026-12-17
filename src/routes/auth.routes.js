@@ -12,6 +12,8 @@ function createAuthRoutes(authService) {
   router.post('/login', controller.login);
   router.get('/verify-email', controller.verifyEmail);
   router.post('/resend-verification', controller.resendVerification);
+  router.get('/google', controller.google);
+  router.get('/google/callback', controller.googleCallback);
   return router;
 }
 
