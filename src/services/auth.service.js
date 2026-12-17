@@ -8,11 +8,23 @@ const { createGoogleService } = require('./google.service');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
+const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000; // 1 hour (RA-06)
 
 function normalizeEmail(email) {
   return String(email || '')
     .trim()
     .toLowerCase();
+}
+
+// Shared by registration and password reset (RA-06): same rules both places.
+function validatePassword(password, confirmPassword) {
+  const errors = [];
+  if (password.length < 10) errors.push('Password must be at least 10 characters');
+  if (password !== confirmPassword) errors.push('Passwords do not match');
+  if (password && isCommonPassword(password)) {
+    errors.push('Password is too common; choose a stronger password');
+  }
+  return errors;
 }
 
 function validateRegistration(input) {
@@ -23,11 +35,7 @@ function validateRegistration(input) {
   const confirmPassword = String(input.confirmPassword || '');
   if (!name) errors.push('Name is required');
   if (!EMAIL_RE.test(email)) errors.push('A valid email is required');
-  if (password.length < 10) errors.push('Password must be at least 10 characters');
-  if (password !== confirmPassword) errors.push('Passwords do not match');
-  if (password && isCommonPassword(password)) {
-    errors.push('Password is too common; choose a stronger password');
-  }
+  errors.push(...validatePassword(password, confirmPassword));
   if (input.termsAccepted !== true) errors.push('Terms acceptance is required');
   return { errors, name, email, password };
 }
@@ -79,6 +87,7 @@ function createAuthService({
       role: 'merchant',
       emailVerified: false,
       authProvider: 'local',
+      tokenVersion: 0,
       termsAcceptedAt: new Date(),
       termsVersion: CURRENT_TERMS_VERSION,
     });
@@ -198,10 +207,70 @@ function createAuthService({
       emailVerified: true,
       googleId: profile.googleId,
       authProvider: 'google',
+      tokenVersion: 0,
       termsAcceptedAt: new Date(),
       termsVersion: CURRENT_TERMS_VERSION,
     });
     return { user: publicUser(user), ...issue(user) };
+  }
+
+  // RA-06 (S1-31): always the same generic response, whether or not an
+  // account exists, so the endpoint cannot be used to probe registered
+  // emails. A single-use token (1 hour) is created only for accounts that
+  // have a password; Google-only accounts are excluded silently. Only the
+  // SHA-256 hash is stored; issuing a new token overwrites the old one.
+  async function forgotPassword(input = {}) {
+    const email = normalizeEmail(input.email);
+    try {
+      const user = email ? await userRepository.findByEmail(email) : null;
+      if (user && user.passwordHash) {
+        const token = crypto.randomBytes(32).toString('hex');
+        await userRepository.update(user._id || user.id, {
+          passwordResetTokenHash: hashToken(token),
+          passwordResetExpiresAt: new Date(now().getTime() + PASSWORD_RESET_TTL_MS),
+        });
+        // Mail failure (e.g. Brevo compliance-review pause) must not change
+        // the response or fail the request.
+        try {
+          if (mail.sendPasswordResetEmail) {
+            await mail.sendPasswordResetEmail({ to: user.email, name: user.name, token });
+          }
+        } catch (err) {
+          logger.error('Password reset email failed:', err.message);
+        }
+      }
+    } catch (err) {
+      logger.error('Forgot-password handling failed:', err.message);
+    }
+    return {
+      message:
+        'If an account with a password exists for this email, a password reset link has been sent.',
+    };
+  }
+
+  // RA-06 (S1-32): valid token sets the new password, clears the token
+  // (single-use) and increments tokenVersion so every session/token issued
+  // before the reset is rejected. Unknown, expired and reused tokens get
+  // the same generic refusal.
+  async function resetPassword(input = {}) {
+    const token = String(input.token || '');
+    const newPassword = String(input.newPassword || '');
+    const confirmPassword = String(input.confirmPassword || '');
+    const errors = validatePassword(newPassword, confirmPassword);
+    if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    const invalid = () =>
+      new AppError(400, 'Reset link is invalid or has expired', 'INVALID_RESET_TOKEN');
+    if (!token) throw invalid();
+    const user = await userRepository.findByPasswordResetTokenHash(hashToken(token));
+    if (!user || !user.passwordResetExpiresAt) throw invalid();
+    if (new Date(user.passwordResetExpiresAt).getTime() < now().getTime()) throw invalid();
+    await userRepository.update(user._id || user.id, {
+      passwordHash: await hash(newPassword),
+      passwordResetTokenHash: null,
+      passwordResetExpiresAt: null,
+      tokenVersion: (user.tokenVersion || 0) + 1,
+    });
+    return { message: 'Password has been reset. Please sign in with your new password.' };
   }
 
   return {
@@ -211,6 +280,8 @@ function createAuthService({
     resendVerification,
     getGoogleAuthUrl,
     googleCallback,
+    forgotPassword,
+    resetPassword,
   };
 }
 
@@ -227,4 +298,12 @@ function publicUser(user) {
   };
 }
 
-module.exports = { createAuthService, validateRegistration, CURRENT_TERMS_VERSION, hashToken };
+module.exports = {
+  createAuthService,
+  validateRegistration,
+  validatePassword,
+  publicUser,
+  CURRENT_TERMS_VERSION,
+  hashToken,
+  PASSWORD_RESET_TTL_MS,
+};
