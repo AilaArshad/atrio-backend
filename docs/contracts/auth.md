@@ -23,7 +23,9 @@ Request: `{ email, password }`
 
 - `200 { user, accessToken, refreshToken, tokenType: "Bearer" }`
   Access token short-lived (default 15m), refresh default 7d; rotation on
-  refresh endpoint is a later task.
+  refresh endpoint is a later task. Tokens carry the user's
+  `tokenVersion`; a password reset increments it and invalidates tokens
+  issued before the reset.
 - `401 INVALID_CREDENTIALS` — generic "Invalid email or password" for both
   unknown email and wrong password. Google-only accounts (no password)
   cannot password-login and get the same generic error.
@@ -93,3 +95,43 @@ Linking rules (D-09):
   Google account.
 - `500 GOOGLE_NOT_CONFIGURED`, `502 GOOGLE_AUTH_FAILED` — Google token/
   profile request failed.
+
+## POST /api/auth/forgot-password (RA-06, S1-31)
+
+Request: `{ email }`
+
+- Always `200 { message }` with the same generic message, whether or not an
+  account exists for that email (no account-existence leak).
+- If the account exists and has a password, a single-use reset token
+  (valid 1 hour; only its SHA-256 hash is stored) is created and a reset
+  email is attempted. Requesting a new link invalidates the previous one.
+- Google-only accounts (no password) are excluded silently: generic
+  response, no token, no email.
+- Email sending is via Brevo and is currently paused under a provider
+  compliance review; a failed or skipped send never changes the response.
+
+## POST /api/auth/reset-password (RA-06, S1-32)
+
+Request: `{ token, newPassword, confirmPassword }`
+
+New password follows the registration rules: ≥ 10 chars, confirm must
+match, common passwords rejected (`400 VALIDATION_ERROR`; the token is not
+consumed by a rejected password).
+
+- `200 { message }` — password updated, token cleared (single-use), and all
+  existing sessions signed out: the user's `tokenVersion` is incremented,
+  so access/refresh tokens issued before the reset are rejected. The old
+  password no longer works.
+- `400 INVALID_RESET_TOKEN` — unknown, expired, or already-used token
+  (same generic message for all three).
+
+## GET /api/auth/me
+
+Requires `Authorization: Bearer <accessToken>`. The token's
+`tokenVersion` must match the user record, so tokens issued before a
+password reset are refused.
+
+- `200 { user }`
+- `401 UNAUTHORIZED` — no bearer token
+- `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
+  reset

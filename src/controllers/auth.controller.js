@@ -1,3 +1,5 @@
+const { publicUser } = require('../services/auth.service');
+
 function parseTermsAccepted(value) {
   return value === true || value === 'true';
 }
@@ -63,7 +65,40 @@ function createAuthController(authService) {
     }
   }
 
-  return { register, login, verifyEmail, resendVerification, google, googleCallback };
+  async function forgotPassword(req, res, next) {
+    try {
+      const result = await authService.forgotPassword(req.body || {});
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function resetPassword(req, res, next) {
+    try {
+      const result = await authService.resetPassword(req.body || {});
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // Behind requireAuth; also proves pre-reset tokens are rejected.
+  async function me(req, res) {
+    res.status(200).json({ user: publicUser(req.user) });
+  }
+
+  return {
+    register,
+    login,
+    verifyEmail,
+    resendVerification,
+    google,
+    googleCallback,
+    forgotPassword,
+    resetPassword,
+    me,
+  };
 }
 
 module.exports = { createAuthController };

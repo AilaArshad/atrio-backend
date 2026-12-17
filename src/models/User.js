@@ -36,6 +36,13 @@ const userSchema = new mongoose.Schema(
     },
     emailVerificationTokenHash: { type: String, default: null, select: false },
     emailVerificationExpiresAt: { type: Date, default: null },
+    // Password reset (RA-06, S1-31/S1-32): only the SHA-256 hash of the
+    // single-use token is stored, with its expiry.
+    passwordResetTokenHash: { type: String, default: null, select: false },
+    passwordResetExpiresAt: { type: Date, default: null },
+    // Incremented on password reset so tokens issued before the reset are
+    // rejected (all sessions signed out).
+    tokenVersion: { type: Number, default: 0 },
     termsAcceptedAt: { type: Date, required: true },
     termsVersion: { type: String, required: true },
   },

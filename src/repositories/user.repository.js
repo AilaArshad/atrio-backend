@@ -4,7 +4,13 @@ const User = require('../models/User');
 function createMongooseUserRepository(model = User) {
   return {
     async findByEmail(email) {
-      return model.findOne({ email }).select('+passwordHash +emailVerificationTokenHash').lean();
+      return model
+        .findOne({ email })
+        .select('+passwordHash +emailVerificationTokenHash +passwordResetTokenHash')
+        .lean();
+    },
+    async findById(id) {
+      return model.findById(id).lean();
     },
     async findByGoogleId(googleId) {
       return model.findOne({ googleId }).lean();
@@ -15,15 +21,27 @@ function createMongooseUserRepository(model = User) {
         .select('+emailVerificationTokenHash')
         .lean();
     },
+    async findByPasswordResetTokenHash(hash) {
+      return model
+        .findOne({ passwordResetTokenHash: hash })
+        .select('+passwordResetTokenHash')
+        .lean();
+    },
     async update(id, data) {
       const doc = await model.findByIdAndUpdate(id, data, { new: true }).lean();
-      if (doc) delete doc.passwordHash;
+      if (doc) {
+        delete doc.passwordHash;
+        delete doc.emailVerificationTokenHash;
+        delete doc.passwordResetTokenHash;
+      }
       return doc;
     },
     async create(data) {
       const doc = await model.create(data);
       const obj = doc.toObject();
       delete obj.passwordHash;
+      delete obj.emailVerificationTokenHash;
+      delete obj.passwordResetTokenHash;
       return obj;
     },
   };
