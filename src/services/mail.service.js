@@ -2,7 +2,8 @@
 // Brevo is the current provider; swapping providers means replacing this file,
 // not the callers. Sending may be paused by the provider (compliance review),
 // so callers must treat send failure as non-fatal. One unified service sends
-// both the email-verification (S1-13) and password-reset (S1-31/S1-32) mail.
+// the email-verification (S1-13), welcome (S1-14..S1-17), password-reset
+// (S1-31/S1-32) and support-invite (S1-44..S1-47) mail.
 function createMailService({ fetchImpl, env = process.env, logger = console } = {}) {
   const doFetch = fetchImpl || globalThis.fetch;
 
@@ -33,6 +34,16 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
       }),
     });
     return { res };
+  }
+
+  // The merchant's display name is user-controlled; escape it before it
+  // goes into an HTML email body.
+  function escapeHtml(value) {
+    return String(value || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   function frontendBase() {
@@ -131,7 +142,52 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
     }
   }
 
-  return { sendVerificationEmail, sendPasswordResetEmail, sendSupportInviteEmail };
+  // Welcome email (S1-14..S1-17), sent after email verification succeeds
+  // (see auth.service verifyEmail for why not at registration). Like
+  // password reset, failure is logged and swallowed as { failed: true } —
+  // the caller retries once and verification itself never fails because
+  // of this email. Reuses the existing Brevo/FRONTEND_URL env names; no
+  // new configuration.
+  async function sendWelcomeEmail({ to, name }) {
+    const link = `${frontendBase()}/`;
+    const greeting = name ? `Hi ${name},` : 'Hi,';
+    try {
+      const { skipped, res } = await send({
+        to,
+        name,
+        skipLabel: 'Welcome',
+        subject: 'Welcome to Atrio — your email is verified',
+        textContent:
+          `${greeting}\n\n` +
+          'Welcome to Atrio. Your email address is verified, so you can now ' +
+          'publish your store and use AI features.\n' +
+          `Open Atrio to get started: ${link}\n` +
+          'If you did not create an Atrio account, ignore this email.',
+        htmlContent:
+          `<p>${escapeHtml(greeting)}</p>` +
+          '<p>Welcome to Atrio. Your email address is verified, so you can ' +
+          'now publish your store and use AI features.</p>' +
+          `<p><a href="${link}">Open Atrio to get started</a></p>` +
+          '<p>If you did not create an Atrio account, ignore this email.</p>',
+      });
+      if (skipped) return { skipped: true };
+      if (!res.ok) {
+        logger.error(`Welcome email failed: Brevo responded ${res.status}`);
+        return { failed: true };
+      }
+      return { sent: true };
+    } catch (err) {
+      logger.error('Welcome email failed:', err.message);
+      return { failed: true };
+    }
+  }
+
+  return {
+    sendVerificationEmail,
+    sendPasswordResetEmail,
+    sendSupportInviteEmail,
+    sendWelcomeEmail,
+  };
 }
 
 module.exports = { createMailService };

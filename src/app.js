@@ -4,6 +4,7 @@ const helmet = require('helmet');
 const healthRoutes = require('./routes/health.routes');
 const { createAuthRoutes } = require('./routes/auth.routes');
 const { createAdminRoutes } = require('./routes/admin.routes');
+const { createMerchantRoutes } = require('./routes/merchant.routes');
 const { createAuthService } = require('./services/auth.service');
 const { createMongooseUserRepository } = require('./repositories/user.repository');
 const { createMongooseSessionRepository } = require('./repositories/session.repository');
@@ -84,6 +85,9 @@ function createApp({
       loginAttempts: attempts,
     }),
   );
+  // Verified-email gate placeholder (S1-14..S1-17): publish/AI-quota routes
+  // in later sprints mount the same requireVerifiedEmail guard.
+  app.use('/api/merchant', createMerchantRoutes({ userRepository: repository }));
   app.use(errorHandler);
   return app;
 }

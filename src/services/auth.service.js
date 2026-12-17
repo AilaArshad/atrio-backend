@@ -170,6 +170,32 @@ function createAuthService({
     return publicUser(user);
   }
 
+  // Welcome email (S1-14..S1-17): sent once, after email verification
+  // succeeds — deliberately NOT at registration. At registration the
+  // address is unproven (it may belong to someone else) and the account
+  // cannot publish or use AI quota yet, so a "welcome, you are ready"
+  // email would be both misdirected and wrong; verification is the first
+  // moment both are true. The verification token is single-use, so this
+  // fires at most once per account through this path. (Accounts created
+  // already-verified via Google do not get this email in this change.)
+  // One retry on failure, then log and give up: a failed/skipped welcome
+  // email never fails or rolls back verification, which has already been
+  // recorded before this runs. A skipped send (mail not configured) is
+  // not retried — retrying cannot fix missing configuration.
+  async function sendWelcomeEmailWithRetry(user) {
+    if (!mail.sendWelcomeEmail) return;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const result = await mail.sendWelcomeEmail({ to: user.email, name: user.name });
+        if (!result || !result.failed) return;
+        logger.error(`Welcome email attempt ${attempt} failed for ${user.email}`);
+      } catch (err) {
+        logger.error(`Welcome email attempt ${attempt} failed for ${user.email}:`, err.message);
+      }
+    }
+    logger.error(`Welcome email giving up after retry for ${user.email}`);
+  }
+
   async function verifyEmail(token) {
     const invalid = () =>
       new AppError(
@@ -186,6 +212,9 @@ function createAuthService({
       emailVerificationTokenHash: null,
       emailVerificationExpiresAt: null,
     });
+    // Verification is recorded first; the welcome email (with one retry)
+    // can fail without affecting it. See sendWelcomeEmailWithRetry.
+    await sendWelcomeEmailWithRetry(user);
     return { email: user.email, emailVerified: true };
   }
 
