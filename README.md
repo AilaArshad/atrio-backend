@@ -43,7 +43,12 @@ lockout, and `LOGIN_LOCKOUT_DURATIONS_SECONDS=60,300,900,3600` is the
 progressive schedule (1m, 5m, 15m, 60m; the last value repeats) until a
 successful login resets it. Locked logins return `429 ACCOUNT_LOCKED` with a
 `Retry-After` header and `retryAfterSeconds` in the error body — see
-`docs/contracts/auth.md`. Attempt state is currently kept in memory
+`docs/contracts/auth.md`. The same tracker also guards every other
+credential endpoint (S1-41): admin/support login, registration,
+forgot-password and resend-verification (internally throttled, generic
+`200` preserved), verify/reset/invite token attempts and TOTP enrolment
+codes (`429 RATE_LIMITED`), each throttled independently so one endpoint's
+lockout never locks another. Attempt state is currently kept in memory
 (per-process, resets on restart, not shared between instances) behind the
 `loginAttempt` service interface, so a Redis/DB store can replace it later.
 

@@ -4,7 +4,11 @@ const { publicUser } = require('./auth.service');
 const tokenService = require('./token.service');
 const totp = require('./totp.service');
 const { ADMIN_ROLES } = require('../middleware/requireRole');
-const { createLoginAttemptService, lockedError } = require('./loginAttempt.service');
+const {
+  createLoginAttemptService,
+  lockedError,
+  rateLimitedError,
+} = require('./loginAttempt.service');
 
 // Admin/support sign-in with mandatory TOTP 2FA (S1-54/S1-56).
 //
@@ -187,10 +191,19 @@ function createAdminService({
       logger.error('Pending TOTP secret could not be decrypted:', err.message);
       throw new AppError(400, 'Start two-factor enrolment again', 'TOTP_ENROLMENT_NOT_STARTED');
     }
+    // S1-41: enrolment-code guessing throttled per account+IP (namespaced,
+    // so it neither locks nor is locked by password login). While locked the
+    // code is not checked; the threshold failure itself returns 429.
+    const throttleKey = `totp-enrolment:${String(account.email || '').toLowerCase()}`;
+    const lock = attempts.check(throttleKey, meta.ip);
+    if (lock.locked) throw rateLimitedError(lock.retryAfterSeconds);
     const code = String(input.totpCode || input.code || '').trim();
     if (!totpService.verifyTotpCode(secret, code, { atMs: now().getTime() })) {
+      const after = attempts.recordFailure(throttleKey, meta.ip);
+      if (after.locked) throw rateLimitedError(after.retryAfterSeconds);
       throw new AppError(401, 'Invalid two-factor code', 'INVALID_TOTP');
     }
+    attempts.recordSuccess(throttleKey, meta.ip);
     const recoveryCodes = totpService.generateRecoveryCodes(8);
     const updated =
       (await userRepository.update(userId(account), {
