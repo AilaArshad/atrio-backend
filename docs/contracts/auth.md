@@ -141,6 +141,9 @@ stored server-side.
 - `400 INVALID_VERIFICATION_TOKEN` — unknown, expired, or already-used token
   (same generic message for all three).
 
+On success a welcome email is sent (see "Welcome email" below). A failed
+welcome send never changes this response.
+
 ## POST /api/auth/resend-verification (RA-01, S1-13)
 
 Request: `{ email }`. Issuing a new link invalidates the previous one.
@@ -272,6 +275,61 @@ password reset are refused.
 - `401 UNAUTHORIZED` — no bearer token
 - `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
   reset
+
+## Verified-email gate + welcome email (D-09, S1-14..S1-17)
+
+A merchant must verify their email address before publishing a store or
+consuming AI quota. The reusable backend guard is
+`requireVerifiedEmail` (`src/middleware/requireVerifiedEmail.js`), mounted
+after `requireAuth` (so it reads the live `emailVerified` flag from the
+user record, not a token claim) and, on merchant-only routes, after
+`requireRole('merchant')`. The real publish/AI-quota endpoints arrive in
+later sprints and must mount this guard; Sprint 1 exposes one minimal
+guarded placeholder route so the behaviour is demonstrable and testable
+now:
+
+### GET /api/merchant/publish-readiness
+
+Auth: `Authorization: Bearer <accessToken>` required. No request body;
+changes no state. The frontend can call it before showing publish/AI
+actions.
+
+- `200 { publishReady: true, emailVerified: boolean, role }` — verified
+  merchant. `super_admin` / `platform_support` accounts are unaffected by
+  the gate and also get `200` (their `emailVerified` is reported as-is);
+  the gate exists to prove a merchant owns their mailbox, while
+  admin/support accounts come from bootstrap/invite flows with mandatory
+  2FA.
+- `403 EMAIL_NOT_VERIFIED` — unverified merchant. Message: "Please verify
+  your email address before publishing or using AI features. Check your
+  inbox for the verification link, or request a new one." The frontend
+  should show the resend-verification prompt
+  (`POST /api/auth/resend-verification`).
+- `401 UNAUTHORIZED` / `401 INVALID_TOKEN` — missing/invalid access token,
+  as on other authenticated routes.
+
+### Welcome email
+
+Template: `sendWelcomeEmail` in `src/services/mail.service.js` (subject
+"Welcome to Atrio — your email is verified"; says the merchant can now
+publish and use AI features, links to `FRONTEND_URL`). It reuses the
+existing mail env names (`BREVO_API_KEY`, `BREVO_SENDER_EMAIL` /
+`EMAIL_FROM`, `FRONTEND_URL`) — no new `.env` variables.
+
+Trigger choice: sent **after email verification succeeds**
+(`GET /api/auth/verify-email`), not at registration. At registration the
+address is unproven — it may belong to someone else — and the account
+cannot publish or use AI quota yet, so a "welcome, you are ready" email
+would be both misdirected and wrong; verification is the first moment
+both are true. The verification token is single-use, so the welcome
+email fires at most once per account through this path. Accounts created
+already-verified via Google sign-in do not receive it in this change.
+
+Failure handling: if the send fails, it is retried once, then logged and
+given up. A failed or skipped (mail not configured) welcome email never
+fails or rolls back verification — verification is recorded first and
+`GET /api/auth/verify-email` still returns
+`200 { email, emailVerified: true }`.
 
 ## Admin auth: roles, mandatory TOTP 2FA (S1-53–S1-56)
 
