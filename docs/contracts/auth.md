@@ -14,6 +14,10 @@ Password stored only as bcrypt hash; never returned.
 
 - `201 { user: { id, name, email, role, emailVerified: false, authProvider: "local", termsAcceptedAt, termsVersion } }`
 - `400 VALIDATION_ERROR`, `409 EMAIL_EXISTS`
+- `429 RATE_LIMITED` — repeated registration attempts for the same
+  email+IP (duplicate-email probing) hit the progressive lockout (S1-41,
+  see "Rate limiting on every credential endpoint" below). Validation
+  errors are not counted.
 
 Email verification is required before publishing/AI quota (D-09). Registration
 triggers a verification email; registration still succeeds if sending fails.
@@ -32,7 +36,7 @@ Request: `{ email, password }`
   unknown email and wrong password. Google-only accounts (no password)
   cannot password-login and get the same generic error.
 
-### Login rate limiting and progressive lockout (RA-08, S1-39/S1-40)
+### Login rate limiting and progressive lockout (RA-08, S1-39/S1-40, extended by S1-41)
 
 Failed logins are counted per account + IP address. Configuration (env, with
 defaults shown in `.env.example`): `LOGIN_MAX_FAILED_ATTEMPTS=5` and
@@ -64,6 +68,45 @@ lockout durations in seconds, one per successive lockout (1m, then 5m, then
   restart and is not shared between instances. The store is injectable
   behind the `loginAttempt` service interface so a Redis/DB store can
   replace it later.
+
+#### Rate limiting on every credential endpoint (S1-41)
+
+The same tracker, threshold and progressive schedule guard every backend
+email/password/token endpoint, keyed by a purpose-namespaced identifier so
+endpoints throttle independently — throttling one never locks another (in
+particular, forgot-password spam cannot lock the victim out of login):
+
+| Endpoint                                        | Throttle key                     | While throttled                                                               |
+| ----------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------- |
+| `POST /api/auth/login`                          | email+IP                         | `429 ACCOUNT_LOCKED`                                                          |
+| `POST /api/admin/auth/login`                    | email+IP                         | `429 ACCOUNT_LOCKED` (wrong TOTP/recovery codes count too)                    |
+| `POST /api/admin/auth/support-login`            | email+IP                         | `429 ACCOUNT_LOCKED` (missing/wrong TOTP counts too)                          |
+| `POST /api/auth/register`                       | `register:<email>`+IP            | `429 RATE_LIMITED` (duplicate-email attempts count; validation errors do not) |
+| `POST /api/auth/forgot-password`                | `forgot-password:<email>`+IP     | generic `200` unchanged; internally no token/email is issued                  |
+| `POST /api/auth/resend-verification`            | `resend-verification:<email>`+IP | generic `200` unchanged; internally no token/email is issued                  |
+| `GET /api/auth/verify-email`                    | token attempts per IP            | `429 RATE_LIMITED`                                                            |
+| `POST /api/auth/reset-password`                 | token attempts per IP            | `429 RATE_LIMITED` (password-rule rejections do not count)                    |
+| `POST /api/auth/support/accept-invite`          | token attempts per IP            | `429 RATE_LIMITED` (password-rule rejections do not count)                    |
+| `POST .../2fa/verify` (admin + support aliases) | `totp-enrolment:<email>`+IP      | `429 RATE_LIMITED`                                                            |
+
+Choice for forgot-password / resend-verification: the generic `200` is
+preserved exactly, throttling is internal only. Returning `429` there would
+not leak account existence by itself (unknown emails count identically),
+but it would give abusers a clear signal and break the established
+"always the same response" contract; suppressing token/email issuance
+achieves the anti-spam/anti-enumeration goal, and the last issued link
+stays valid because a throttled request does not overwrite it. Every
+request counts identically — known, unknown, Google-only and
+already-verified alike.
+
+For the token/code endpoints the threshold failure itself returns the
+generic `429 RATE_LIMITED` ("Too many attempts. Please try again later.",
+with `Retry-After` header + `retryAfterSeconds`, same shape as
+`ACCOUNT_LOCKED`); while locked the presented token/code is not checked,
+so the response never reveals whether it was valid. A success clears that
+endpoint's counter and lockout level. Per-IP token throttling can
+temporarily affect other users behind the same NAT/proxy IP; the lockout
+is short (first step 60s) and clears on success.
 
 ## POST /api/auth/refresh (RA-07, S1-34/S1-37)
 
@@ -140,6 +183,9 @@ stored server-side.
 - `200 { email, emailVerified: true }`
 - `400 INVALID_VERIFICATION_TOKEN` — unknown, expired, or already-used token
   (same generic message for all three).
+- `429 RATE_LIMITED` — repeated invalid-token attempts from one IP hit the
+  progressive lockout (S1-41, see above); while locked even a valid token
+  is refused with the same generic `429`.
 
 On success a welcome email is sent (see "Welcome email" below). A failed
 welcome send never changes this response.
@@ -150,6 +196,9 @@ Request: `{ email }`. Issuing a new link invalidates the previous one.
 
 - Always `200 { message }` with the same generic message, whether or not an
   unverified account exists for that email (no account-existence leak).
+  Repeated requests are internally throttled per email+IP (S1-41): while
+  throttled no new link is issued/emailed and the response is unchanged, so
+  the last emailed link stays valid.
 
 ## GET /api/auth/google (RA-03 registration S1-19, RA-05 login S1-27)
 
@@ -249,6 +298,10 @@ Request: `{ email }`
   response, no token, no email.
 - Email sending is via Brevo and is currently paused under a provider
   compliance review; a failed or skipped send never changes the response.
+- Repeated requests are internally throttled per email+IP (S1-41): while
+  throttled no token is created and no email is sent, the generic `200` is
+  unchanged, and the last issued reset link stays valid. Throttling here
+  never locks the account's login.
 
 ## POST /api/auth/reset-password (RA-06, S1-32)
 
@@ -264,6 +317,9 @@ consumed by a rejected password).
   issued before the reset are rejected. The old password no longer works.
 - `400 INVALID_RESET_TOKEN` — unknown, expired, or already-used token
   (same generic message for all three).
+- `429 RATE_LIMITED` — repeated invalid-token attempts from one IP hit the
+  progressive lockout (S1-41, see above); password-rule rejections
+  (`400 VALIDATION_ERROR`) are not counted and never consume the token.
 
 ## GET /api/auth/me
 
@@ -419,6 +475,8 @@ twoFactorEnabled: true, twoFactorVerified: true, recoveryCodes }` — 2FA
 - `400 TOTP_ENROLMENT_NOT_STARTED` — enrol was not called first.
 - `401 INVALID_TOTP` — wrong code; 2FA stays disabled and enrolment can be
   retried with the same pending secret.
+- `429 RATE_LIMITED` — repeated wrong codes hit the progressive lockout
+  (S1-41, per account+IP); while locked the code is not checked.
 - `409 TOTP_ALREADY_ENABLED` — as above.
 
 (`POST /api/admin/auth/2fa/confirm` is accepted as an alias.)
@@ -477,6 +535,8 @@ token is consumed (single-use).
 - `400 VALIDATION_ERROR` — missing name or weak/mismatched/common password.
 - `400 INVALID_INVITE_TOKEN` — unknown, expired, superseded, or already
   used token (same generic message for all).
+- `429 RATE_LIMITED` — repeated invalid-token attempts from one IP hit the
+  progressive lockout (S1-41); password-rule rejections are not counted.
 - `409 EMAIL_EXISTS` — the email was registered after the invite was sent.
 
 ### POST /api/auth/support/2fa/enrol
@@ -498,6 +558,8 @@ Auth: as enrol. Request: `{ code }` (6-digit TOTP; ±1 step drift allowed).
   password + code.
 - `400 TOTP_NOT_STARTED` — enrol was not called first.
 - `401 INVALID_TOTP` — wrong code; 2FA stays disabled.
+- `429 RATE_LIMITED` — repeated wrong codes hit the progressive lockout
+  (S1-41, same shared enrolment flow as `/api/admin/auth/2fa/verify`).
 - `409 TOTP_ALREADY_ENABLED`.
 
 ### Login behaviour for platform_support
