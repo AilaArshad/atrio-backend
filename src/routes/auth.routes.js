@@ -4,8 +4,10 @@ const { createAuthService } = require('../services/auth.service');
 const { createMongooseUserRepository } = require('../repositories/user.repository');
 const { createMongooseSessionRepository } = require('../repositories/session.repository');
 const { createRequireAuth } = require('../middleware/auth');
+const { createLoginAttemptService } = require('../services/loginAttempt.service');
+const { createLoginRateLimit } = require('../middleware/rateLimit');
 
-function createAuthRoutes(authService, userRepository, sessionRepository) {
+function createAuthRoutes(authService, userRepository, sessionRepository, { loginAttempts } = {}) {
   // Prefer repositories explicitly passed in, then the ones an injected
   // auth service was built with (tests), then the Mongoose implementations
   // (production). This keeps requireAuth's tokenVersion check reading from
@@ -16,13 +18,24 @@ function createAuthRoutes(authService, userRepository, sessionRepository) {
     sessionRepository ||
     (authService && authService.sessionRepository) ||
     createMongooseSessionRepository();
+  // One shared login-attempt tracker for the rate-limit guard and the auth
+  // service, so the guard sees the failures the service records. When an
+  // authService is injected (tests), its own tracker is reused unless one
+  // is passed explicitly; the service enforces the lockout either way.
+  const attempts =
+    loginAttempts || (authService && authService.loginAttempts) || createLoginAttemptService();
   const service =
-    authService || createAuthService({ userRepository: repository, sessionRepository: sessions });
+    authService ||
+    createAuthService({
+      userRepository: repository,
+      sessionRepository: sessions,
+      loginAttempts: attempts,
+    });
   const controller = createAuthController(service);
   const requireAuth = createRequireAuth({ userRepository: repository });
   const router = express.Router();
   router.post('/register', controller.register);
-  router.post('/login', controller.login);
+  router.post('/login', createLoginRateLimit(attempts), controller.login);
   router.post('/refresh', controller.refresh);
   router.post('/logout', requireAuth, controller.logout);
   router.get('/verify-email', controller.verifyEmail);

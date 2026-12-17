@@ -5,7 +5,7 @@ const healthRoutes = require('./routes/health.routes');
 const { createAuthRoutes } = require('./routes/auth.routes');
 const errorHandler = require('./middleware/errorHandler');
 
-function createApp({ authService, userRepository, sessionRepository } = {}) {
+function createApp({ authService, userRepository, sessionRepository, loginAttempts } = {}) {
   const app = express();
   app.use(helmet());
   const allowedOrigins = [
@@ -26,7 +26,10 @@ function createApp({ authService, userRepository, sessionRepository } = {}) {
   );
   app.use(express.json());
   app.use('/health', healthRoutes);
-  app.use('/api/auth', createAuthRoutes(authService, userRepository, sessionRepository));
+  app.use(
+    '/api/auth',
+    createAuthRoutes(authService, userRepository, sessionRepository, { loginAttempts }),
+  );
   app.use(errorHandler);
   return app;
 }

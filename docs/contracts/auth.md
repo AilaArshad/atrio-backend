@@ -1,6 +1,7 @@
 # Auth API Contract v1
 
-Base: `/api/auth`. JSON. Errors: `{ "error": { "message": string, "code": string } }`.
+Base: `/api/auth`. JSON. Errors: `{ "error": { "message": string, "code": string } }`
+(rate-limit errors add `retryAfterSeconds`, see login lockout below).
 
 ## POST /api/auth/register (RA-01, S1-11/S1-12)
 
@@ -30,6 +31,39 @@ Request: `{ email, password }`
 - `401 INVALID_CREDENTIALS` — generic "Invalid email or password" for both
   unknown email and wrong password. Google-only accounts (no password)
   cannot password-login and get the same generic error.
+
+### Login rate limiting and progressive lockout (RA-08, S1-39/S1-40)
+
+Failed logins are counted per account + IP address. Configuration (env, with
+defaults shown in `.env.example`): `LOGIN_MAX_FAILED_ATTEMPTS=5` and
+`LOGIN_LOCKOUT_DURATIONS_SECONDS=60,300,900,3600` — a configurable list of
+lockout durations in seconds, one per successive lockout (1m, then 5m, then
+15m, then 60m; the last value repeats for further lockouts).
+
+- Failures below the maximum: `401 INVALID_CREDENTIALS` as above. This
+  includes unknown emails and Google-only accounts (no password), which get
+  the same generic refusal and count as failures identically.
+- The failure that reaches the maximum starts the lockout and returns
+  `429 ACCOUNT_LOCKED`. While locked, every login for that account+IP —
+  including one with the correct password — is refused with the same
+  `429 ACCOUNT_LOCKED` and the generic message "Too many failed login
+  attempts. Please try again later." The password is not checked and no
+  session is created during lockout, so the response never reveals whether
+  it was correct; unknown emails accumulate failures and lock out
+  identically, so it does not reveal whether the account exists either.
+- `429` responses carry retry-after both ways: a `Retry-After: <seconds>`
+  header and `retryAfterSeconds` in the error body:
+  `{ "error": { "message": string, "code": "ACCOUNT_LOCKED", "retryAfterSeconds": number } }`.
+- When a lockout expires, the failure counter restarts but the lockout level
+  is kept, so the next lockout uses the next (longer) duration. A successful
+  login (which creates the server-side session as above) resets both the
+  counter and the level. Failures for a different account, or the same
+  account from a different IP, are counted separately and are not locked out
+  by another pair's failures.
+- Limitation: attempt state is kept in memory, per-process — it resets on
+  restart and is not shared between instances. The store is injectable
+  behind the `loginAttempt` service interface so a Redis/DB store can
+  replace it later.
 
 ## POST /api/auth/refresh (RA-07, S1-34/S1-37)
 

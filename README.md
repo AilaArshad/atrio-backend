@@ -35,6 +35,18 @@ npm run dev
 
 Health check: `GET http://localhost:5000/health`
 
+## Login Rate Limiting (RA-08)
+
+Login lockout is configured from the environment (defaults in `.env.example`):
+`LOGIN_MAX_FAILED_ATTEMPTS=5` consecutive failures per account+IP trigger a
+lockout, and `LOGIN_LOCKOUT_DURATIONS_SECONDS=60,300,900,3600` is the
+progressive schedule (1m, 5m, 15m, 60m; the last value repeats) until a
+successful login resets it. Locked logins return `429 ACCOUNT_LOCKED` with a
+`Retry-After` header and `retryAfterSeconds` in the error body — see
+`docs/contracts/auth.md`. Attempt state is currently kept in memory
+(per-process, resets on restart, not shared between instances) behind the
+`loginAttempt` service interface, so a Redis/DB store can replace it later.
+
 ## Scripts
 
 | Command          | Description            |
