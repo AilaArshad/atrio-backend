@@ -204,3 +204,43 @@ password reset are refused.
 - `401 UNAUTHORIZED` — no bearer token
 - `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
   reset
+
+## POST /api/admin/auth/support-login (S1-49/S1-50/S1-51)
+
+Support sign-in. Request: `{ email, password, totpCode }`.
+
+- `platform_support` accounts ONLY. Merchant and `super_admin` credentials
+  are refused with the same generic `401 INVALID_CREDENTIALS`
+  ("Invalid email or password") as a wrong password or unknown email, and
+  count as lockout failures identically (same progressive lockout as login).
+- TOTP two-factor authentication is MANDATORY (D-09; RFC 6238, 6 digits,
+  30s step, ±1 step drift). The per-user secret is stored AES-256-GCM
+  encrypted under env `TOTP_ENCRYPTION_KEY` (name only in `.env.example`)
+  and is never returned. Missing/wrong/malformed codes:
+  `401 INVALID_TOTP`, counted as lockout failures, no session issued.
+- Password correct but TOTP not yet enrolled: `403` with
+  `{ enrolmentRequired: true, twoFactorEnrolmentRequired: true, user: { id, email, role }, error: { code: "TOTP_ENROLMENT_REQUIRED", ... } }`
+  — a limited state with NO access/refresh tokens until enrolment completes.
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer" }` — same
+  session shape as merchant login (server-side session, rotating refresh).
+- There is NO Google sign-in for support/admin: no `/api/admin/auth/google`
+  endpoint exists, Google callback refuses non-merchant accounts
+  (`403 GOOGLE_NOT_ALLOWED`), and `POST /api/auth/login` refuses
+  `super_admin` / `platform_support` accounts with the generic
+  `401 INVALID_CREDENTIALS`, so 2FA cannot be bypassed via merchant login.
+
+### Admin role restrictions (S1-50/S1-51)
+
+Auth: `Authorization: Bearer <accessToken>`; the stored user role is checked
+by the `requireRole` middleware (`403 FORBIDDEN`, `401` when unauthenticated).
+
+| Route                                                   | platform_support | super_admin | merchant |
+| ------------------------------------------------------- | ---------------- | ----------- | -------- |
+| `GET /api/admin/status` (deployment/audit status stubs) | 200              | 200         | 403      |
+| `POST /api/admin/stores/:id/suspend`                    | 403              | 501 stub    | 403      |
+| `PUT /api/admin/plans/:id`                              | 403              | 501 stub    | 403      |
+
+Support is read-only for status and cannot suspend stores, change plans, or
+edit merchant data. Suspend/plan handlers are guard-only stubs returning
+`501 NOT_IMPLEMENTED` for `super_admin`; the real operations land with the
+AD epic, behind these same guards.

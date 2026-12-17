@@ -3,6 +3,11 @@ const cors = require('cors');
 const helmet = require('helmet');
 const healthRoutes = require('./routes/health.routes');
 const { createAuthRoutes } = require('./routes/auth.routes');
+const { createAdminRoutes } = require('./routes/admin.routes');
+const { createAuthService } = require('./services/auth.service');
+const { createMongooseUserRepository } = require('./repositories/user.repository');
+const { createMongooseSessionRepository } = require('./repositories/session.repository');
+const { createLoginAttemptService } = require('./services/loginAttempt.service');
 const errorHandler = require('./middleware/errorHandler');
 
 function createApp({ authService, userRepository, sessionRepository, loginAttempts } = {}) {
@@ -26,9 +31,34 @@ function createApp({ authService, userRepository, sessionRepository, loginAttemp
   );
   app.use(express.json());
   app.use('/health', healthRoutes);
+  // Resolve shared dependencies once so merchant auth and admin/support
+  // routes read the same user/session stores and share one lockout tracker.
+  const repository =
+    userRepository || (authService && authService.userRepository) || createMongooseUserRepository();
+  const sessions =
+    sessionRepository ||
+    (authService && authService.sessionRepository) ||
+    createMongooseSessionRepository();
+  const attempts =
+    loginAttempts || (authService && authService.loginAttempts) || createLoginAttemptService();
+  const service =
+    authService ||
+    createAuthService({
+      userRepository: repository,
+      sessionRepository: sessions,
+      loginAttempts: attempts,
+    });
   app.use(
     '/api/auth',
-    createAuthRoutes(authService, userRepository, sessionRepository, { loginAttempts }),
+    createAuthRoutes(service, repository, sessions, { loginAttempts: attempts }),
+  );
+  app.use(
+    '/api/admin',
+    createAdminRoutes({
+      authService: service,
+      userRepository: repository,
+      loginAttempts: attempts,
+    }),
   );
   app.use(errorHandler);
   return app;

@@ -7,6 +7,7 @@ const { createInMemorySessionRepository } = require('../repositories/session.rep
 const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
 const { createLoginAttemptService, lockedError } = require('./loginAttempt.service');
+const { createTotpService } = require('./totp.service');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
@@ -57,6 +58,7 @@ function createAuthService({
   mailService,
   googleService,
   loginAttempts,
+  totpService,
   logger = console,
   now = () => new Date(),
 }) {
@@ -74,6 +76,8 @@ function createAuthService({
   // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
   // supply a fake clock / config and reset state between cases.
   const attempts = loginAttempts || createLoginAttemptService();
+  // TOTP 2FA (S1-49..S1-51); injectable for tests (fixed key/clock).
+  const totp = totpService || createTotpService();
 
   // Creates a server-side session and the refresh token bound to it. Only
   // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
@@ -203,8 +207,14 @@ function createAuthService({
     // Google-only accounts have no password hash and cannot password-login;
     // that generic refusal counts as a failure, exactly like an unknown
     // email or a wrong password.
+    // Merchant sign-in is for merchants only: super_admin / platform_support
+    // accounts must use their admin/support sign-in with mandatory TOTP
+    // (D-09, S1-49), so this endpoint can never bypass 2FA. Refused with
+    // the same generic error and counted as a failure identically.
     const ok =
-      user && password && user.passwordHash ? await compare(password, user.passwordHash) : false;
+      user && password && user.passwordHash && (user.role || 'merchant') === 'merchant'
+        ? await compare(password, user.passwordHash)
+        : false;
     if (!ok) {
       const after = attempts.recordFailure(email, meta.ip);
       // The failure that reaches the threshold starts the lockout and is
@@ -214,6 +224,51 @@ function createAuthService({
     }
     // Session creation is part of success: only reset the counter/level
     // once the session-bound sign-in has actually completed.
+    const result = await signIn(user, meta);
+    attempts.recordSuccess(email, meta.ip);
+    return result;
+  }
+
+  // Support sign-in (S1-49..S1-51, D-09): platform_support ONLY, password +
+  // mandatory TOTP. Merchant and super_admin credentials are refused with
+  // the same generic error as a wrong password / unknown email, and count
+  // as lockout failures identically, so the endpoint reveals neither the
+  // account's existence nor its role. No Google sign-in exists for support.
+  // An unenrolled support account (password correct, TOTP not set up) gets
+  // an enrolment-required limited state and NO session/tokens. Missing or
+  // wrong TOTP codes are refused and counted as failures, so guessing codes
+  // locks out like guessing passwords.
+  async function supportLogin(input = {}, meta = {}) {
+    const email = normalizeEmail(input.email);
+    const password = String(input.password || '');
+    const totpCode = String(input.totpCode || '').trim();
+    const lock = attempts.check(email, meta.ip);
+    if (lock.locked) throw lockedError(lock.retryAfterSeconds);
+    const fail = () => {
+      const after = attempts.recordFailure(email, meta.ip);
+      if (after.locked) throw lockedError(after.retryAfterSeconds);
+    };
+    const user = email ? await userRepository.findByEmail(email) : null;
+    const passwordOk =
+      user && password && user.passwordHash && user.role === 'platform_support'
+        ? await compare(password, user.passwordHash)
+        : false;
+    if (!passwordOk) {
+      fail();
+      throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
+    }
+    if (!user.totpSecretEncrypted || !user.totpEnabledAt) {
+      return {
+        enrolmentRequired: true,
+        twoFactorEnrolmentRequired: true,
+        user: { id: String(user._id || user.id), email: user.email, role: user.role },
+      };
+    }
+    const secret = totp.decryptSecret(user.totpSecretEncrypted);
+    if (!totpCode || !totp.verifyCode(secret, totpCode)) {
+      fail();
+      throw new AppError(401, 'A valid two-factor code is required', 'INVALID_TOTP');
+    }
     const result = await signIn(user, meta);
     attempts.recordSuccess(email, meta.ip);
     return result;
@@ -337,10 +392,28 @@ function createAuthService({
 
     if (userRepository.findByGoogleId) {
       const byGoogleId = await userRepository.findByGoogleId(profile.googleId);
-      if (byGoogleId) return signIn(byGoogleId, meta);
+      if (byGoogleId) {
+        // No Google sign-in for super_admin / platform_support (D-09):
+        // those accounts sign in with password + mandatory TOTP only.
+        if ((byGoogleId.role || 'merchant') !== 'merchant') {
+          throw new AppError(
+            403,
+            'Google sign-in is not available for this account',
+            'GOOGLE_NOT_ALLOWED',
+          );
+        }
+        return signIn(byGoogleId, meta);
+      }
     }
 
     const existing = await userRepository.findByEmail(profile.email);
+    if (existing && (existing.role || 'merchant') !== 'merchant') {
+      throw new AppError(
+        403,
+        'Google sign-in is not available for this account',
+        'GOOGLE_NOT_ALLOWED',
+      );
+    }
     if (existing) {
       if (!existing.emailVerified) {
         throw new AppError(
@@ -456,6 +529,7 @@ function createAuthService({
   return {
     register,
     login,
+    supportLogin,
     refresh,
     logout,
     verifyEmail,
