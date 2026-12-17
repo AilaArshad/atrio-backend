@@ -1,8 +1,30 @@
 # Atrio Backend
 
-![CI](https://img.shields.io/badge/CI-pending-lightgrey) ![Node](https://img.shields.io/badge/Node-20%20LTS-green) ![Express](https://img.shields.io/badge/Express-MVC-black) ![MongoDB](https://img.shields.io/badge/MongoDB-Atlas-green) ![Status](https://img.shields.io/badge/Sprint%201-in%20progress-orange)
+![CI](https://img.shields.io/badge/CI-pending-lightgrey) ![Node](https://img.shields.io/badge/Node-20%20LTS-green) ![Express](https://img.shields.io/badge/Express-MVC-black) ![MongoDB](https://img.shields.io/badge/MongoDB-Atlas-green) ![Status](https://img.shields.io/badge/Sprint%201%20backend-complete%20on%20dev-green)
 
 Backend services for **Atrio**, an AI e-commerce store builder for non-technical Pakistani merchants. Sprint 1 delivers the accounts service: registration, email verification, Google sign-in, sessions, rate limiting, and mandatory-2FA admin/support sign-in (Epic 2, RA-01–RA-11).
+
+## Sprint 1 Backend Status — Complete on `dev` (S1-57)
+
+- Foundation: schemas + indexes (S1-4), tenant isolation (S1-5), mail
+  interface (S1-7), provider shortlist (S1-9).
+- Registration + terms, password rules (S1-11/S1-12); email verification
+  (S1-13); verified-email gate for publish/AI + welcome email
+  (S1-14..S1-17).
+- Google registration/linking, same verified email only (S1-19/S1-20);
+  Google login for linked/verified merchants (S1-27..S1-29).
+- Login (S1-23/S1-24); password reset, sign out everywhere (S1-31/S1-32).
+- Sessions: rotating refresh, list/revoke (S1-34..S1-38).
+- Rate limiting/progressive lockout on login and every credential
+  endpoint (S1-39..S1-42).
+- Support invites + mandatory TOTP (S1-44..S1-47); support sign-in and
+  role restrictions (S1-49..S1-51).
+- Super Admin roles, mandatory TOTP 2FA, bootstrap (S1-53..S1-56).
+- Acceptance + security suites (S1-21/S1-25/S1-33, S1-57); demo script in
+  `docs/demo-prep.md`.
+- **Not done:** deployment (S1-2) — see `docs/deployment.md` for exactly
+  what remains. Brevo email sending is paused under provider review;
+  live Google/email are not claimed. `dev` has not merged to `staging`.
 
 ## Tech Stack
 
@@ -59,6 +81,9 @@ lockout never locks another. Attempt state is currently kept in memory
 - `docs/tenant-isolation.md` — cross-account isolation pattern (S1-5)
 - `docs/mail.md` — mail service interface and outcomes (S1-7)
 - `docs/provider-shortlist.md` — AI/cloud provider shortlist + spike plan (S1-9)
+- `docs/acceptance-checklist.md` — RA-story → test mapping
+- `docs/demo-prep.md` — Sprint 1 demo script + honest limits (S1-57)
+- `docs/deployment.md` — what remains to deploy (S1-2); not deployed yet
 
 ## Scripts
 
