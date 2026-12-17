@@ -11,6 +11,8 @@ module.exports = [
         require: 'readonly',
         module: 'readonly',
         __dirname: 'readonly',
+        Buffer: 'readonly',
+        URLSearchParams: 'readonly',
       },
     },
     rules: { 'no-unused-vars': ['error', { argsIgnorePattern: '^_' }] },

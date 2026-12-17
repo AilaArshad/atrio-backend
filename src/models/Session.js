@@ -15,6 +15,10 @@ const sessionSchema = new mongoose.Schema(
     // user's version (and revokes all sessions), so pre-reset refresh
     // tokens cannot mint new sessions (RA-06 + RA-07).
     tokenVersion: { type: Number, default: 0 },
+    // True only for admin sessions that passed TOTP 2FA (S1-54/S1-56);
+    // refresh preserves it so rotated admin tokens keep the claim, and
+    // merchant sessions can never gain it by refreshing.
+    twoFactorVerified: { type: Boolean, default: false },
     revoked: { type: Boolean, default: false, index: true },
     revokedAt: { type: Date, default: null },
     revokedReason: {

@@ -204,3 +204,102 @@ password reset are refused.
 - `401 UNAUTHORIZED` — no bearer token
 - `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
   reset
+
+## Admin auth: roles, mandatory TOTP 2FA (S1-53–S1-56)
+
+Roles are `merchant` (default, self-registered), `super_admin` and
+`platform_support`. Admin/support accounts are never self-registered: the
+first `super_admin` is created once by `scripts/bootstrap-super-admin.js`
+from `SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` (optional
+`SUPER_ADMIN_NAME`) environment variables — there are no default
+credentials, the script refuses to run if any `super_admin` already exists,
+and the registration password rules apply. TOTP two-factor authentication
+(RFC 6238, SHA1, 6 digits, 30-second step, ±1 step drift) is mandatory for
+`super_admin` and `platform_support` accounts.
+
+Admin routes sit behind `requireAuth` + `requireRole('super_admin',
+'platform_support')` + a `twoFactorVerified` token claim:
+
+- `401 UNAUTHORIZED` / `401 INVALID_TOKEN` — missing/invalid access token.
+- `403 FORBIDDEN` — authenticated account whose role is not allowed (e.g. a
+  merchant token on an admin route).
+- `403 TWO_FACTOR_REQUIRED` — admin-role token whose session did not pass
+  2FA. Only admin login / 2FA enrolment mint `twoFactorVerified` sessions;
+  refreshing such a session preserves the claim, and merchant login and
+  Google sign-in refuse admin accounts with `403 ADMIN_LOGIN_REQUIRED`, so
+  there is no non-2FA path to an admin session.
+
+The TOTP secret is stored only encrypted with AES-256-GCM under the
+`TOTP_ENCRYPTION_KEY` environment variable (32 bytes as 64 hex chars or
+base64; required in production — outside production a development-only key
+is derived with a warning, and secrets enrolled under it cannot be
+decrypted once a real key is set, so set the key before enrolling a real
+admin). `TOTP_ISSUER` optionally overrides the authenticator issuer name
+(default `Atrio`). Recovery codes are shown once and stored only as SHA-256
+hashes; each is single-use. User objects include `twoFactorEnabled`.
+
+### POST /api/admin/auth/login (S1-56)
+
+Request: `{ email, password, totpCode?, recoveryCode? }`
+
+Failed attempts count toward the same progressive lockout as merchant login
+(`429 ACCOUNT_LOCKED` with `Retry-After`, see above).
+
+- `401 INVALID_CREDENTIALS` — generic error for unknown email / wrong
+  password (no account-existence leak).
+- `403 FORBIDDEN` — correct password for a merchant account.
+- `200 { enrolmentRequired: true, twoFactorEnrolmentRequired: true,
+enrolmentToken, tokenType: "Bearer", user }` — password correct but 2FA
+  not enrolled yet. No access/refresh token is issued. The enrolment token
+  is a 10-minute, single-purpose token accepted **only** by the two 2FA
+  enrolment endpoints below; every other route rejects it with `401`.
+- `403 TWO_FACTOR_REQUIRED` — 2FA enrolled but neither `totpCode` nor
+  `recoveryCode` supplied.
+- `401 INVALID_TOTP` — wrong/expired `totpCode`, or unknown/already-used
+  `recoveryCode` (counts toward lockout).
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer",
+twoFactorVerified: true }` — same session shape as merchant login
+  (rotating refresh token bound to a server-side session). A presented
+  `recoveryCode` is consumed before the session is issued.
+
+### POST /api/admin/auth/2fa/enrol
+
+Requires `Authorization: Bearer <enrolmentToken>`. Generates a fresh TOTP
+secret, stores it encrypted as the pending secret (restarting enrolment
+invalidates the previous pending secret), and returns it once:
+
+- `200 { secret, otpauthUri, issuer, account }` — `otpauthUri` is an
+  `otpauth://totp/...` URI for authenticator apps (QR encoding is a
+  frontend concern).
+- `401 UNAUTHORIZED` / `401 INVALID_TOKEN` — missing/invalid enrolment
+  token (access tokens are not accepted here).
+- `403 FORBIDDEN` — enrolment token for a non-admin account.
+- `409 TOTP_ALREADY_ENABLED` — 2FA already enabled; re-enrolment is not
+  available through this endpoint.
+
+(`POST /api/admin/auth/2fa/enroll` is accepted as an alias.)
+
+### POST /api/admin/auth/2fa/verify
+
+Requires `Authorization: Bearer <enrolmentToken>`.
+Request: `{ totpCode }`
+
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer",
+twoFactorEnabled: true, twoFactorVerified: true, recoveryCodes }` — 2FA
+  is now mandatory for this account, `recoveryCodes` (8 codes) are returned
+  once and stored hashed, and a full session is issued (the password was
+  already proved to obtain the enrolment token). Store the recovery codes
+  somewhere safe; they cannot be shown again.
+- `400 TOTP_ENROLMENT_NOT_STARTED` — enrol was not called first.
+- `401 INVALID_TOTP` — wrong code; 2FA stays disabled and enrolment can be
+  retried with the same pending secret.
+- `409 TOTP_ALREADY_ENABLED` — as above.
+
+(`POST /api/admin/auth/2fa/confirm` is accepted as an alias.)
+
+### GET /api/admin/me
+
+Requires an admin-role, 2FA-verified access token (see the status codes at
+the top of this section).
+
+- `200 { user }`

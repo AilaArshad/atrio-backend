@@ -3,9 +3,20 @@ const cors = require('cors');
 const helmet = require('helmet');
 const healthRoutes = require('./routes/health.routes');
 const { createAuthRoutes } = require('./routes/auth.routes');
+const { createAdminRoutes } = require('./routes/admin.routes');
+const { createAuthService } = require('./services/auth.service');
+const { createMongooseUserRepository } = require('./repositories/user.repository');
+const { createMongooseSessionRepository } = require('./repositories/session.repository');
+const { createLoginAttemptService } = require('./services/loginAttempt.service');
 const errorHandler = require('./middleware/errorHandler');
 
-function createApp({ authService, userRepository, sessionRepository, loginAttempts } = {}) {
+function createApp({
+  authService,
+  adminService,
+  userRepository,
+  sessionRepository,
+  loginAttempts,
+} = {}) {
   const app = express();
   app.use(helmet());
   const allowedOrigins = [
@@ -26,9 +37,36 @@ function createApp({ authService, userRepository, sessionRepository, loginAttemp
   );
   app.use(express.json());
   app.use('/health', healthRoutes);
+  // One shared user/session store and login-attempt tracker for merchant and
+  // admin auth, so lockout and sessions behave identically on both logins.
+  // Injected services (tests) bring their own repositories/tracker.
+  const repository =
+    userRepository || (authService && authService.userRepository) || createMongooseUserRepository();
+  const sessions =
+    sessionRepository ||
+    (authService && authService.sessionRepository) ||
+    createMongooseSessionRepository();
+  const attempts =
+    loginAttempts || (authService && authService.loginAttempts) || createLoginAttemptService();
+  const service =
+    authService ||
+    createAuthService({
+      userRepository: repository,
+      sessionRepository: sessions,
+      loginAttempts: attempts,
+    });
   app.use(
     '/api/auth',
-    createAuthRoutes(authService, userRepository, sessionRepository, { loginAttempts }),
+    createAuthRoutes(service, repository, sessions, { loginAttempts: attempts }),
+  );
+  app.use(
+    '/api/admin',
+    createAdminRoutes({
+      authService: service,
+      adminService,
+      userRepository: repository,
+      loginAttempts: attempts,
+    }),
   );
   app.use(errorHandler);
   return app;

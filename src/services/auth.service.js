@@ -79,7 +79,7 @@ function createAuthService({
   // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
   // The user's current tokenVersion is recorded so a later password reset
   // (which increments it) also invalidates this session's refresh token.
-  async function createSession(user, familyId, meta = {}) {
+  async function createSession(user, familyId, meta = {}, { twoFactorVerified = false } = {}) {
     const refreshToken = tokenSvc.generateRefreshToken();
     const issuedAt = now();
     const session = await sessions.create({
@@ -88,6 +88,7 @@ function createAuthService({
       refreshTokenHash: tokenSvc.hashRefreshToken(refreshToken),
       expiresAt: new Date(issuedAt.getTime() + tokenSvc.refreshTokenTtlMs()),
       tokenVersion: user.tokenVersion || 0,
+      twoFactorVerified: twoFactorVerified === true,
       revoked: false,
       revokedAt: null,
       revokedReason: null,
@@ -98,10 +99,15 @@ function createAuthService({
     return { session, refreshToken };
   }
 
-  function tokenResponse(user, session, refreshToken) {
+  function tokenResponse(user, session, refreshToken, { twoFactorVerified } = {}) {
     return {
       user: publicUser(user),
-      accessToken: tokenSvc.issueAccessToken(user, session),
+      accessToken: tokenSvc.issueAccessToken(user, session, {
+        twoFactorVerified:
+          twoFactorVerified !== undefined
+            ? twoFactorVerified
+            : Boolean(session && session.twoFactorVerified),
+      }),
       refreshToken,
       tokenType: 'Bearer',
     };
@@ -109,9 +115,11 @@ function createAuthService({
 
   // Every successful sign-in (password login or Google) starts a session
   // family and returns the same response shape as before.
-  async function signIn(user, meta = {}) {
-    const { session, refreshToken } = await createSession(user, null, meta);
-    return tokenResponse(user, session, refreshToken);
+  async function signIn(user, meta = {}, { twoFactorVerified = false } = {}) {
+    const { session, refreshToken } = await createSession(user, null, meta, {
+      twoFactorVerified,
+    });
+    return tokenResponse(user, session, refreshToken, { twoFactorVerified });
   }
 
   // Single-use expiring verification token (S1-13). Only the SHA-256 hash is
@@ -212,6 +220,16 @@ function createAuthService({
       if (after.locked) throw lockedError(after.retryAfterSeconds);
       throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
     }
+    // Admin/support accounts must use the admin login with mandatory TOTP
+    // 2FA (S1-54/S1-56); the merchant login never issues them a session.
+    // Revealed only after the correct password, like the admin login's 403.
+    if (user.role && user.role !== 'merchant') {
+      throw new AppError(
+        403,
+        'Admin accounts must sign in through the admin login',
+        'ADMIN_LOGIN_REQUIRED',
+      );
+    }
     // Session creation is part of success: only reset the counter/level
     // once the session-bound sign-in has actually completed.
     const result = await signIn(user, meta);
@@ -281,6 +299,7 @@ function createAuthService({
       effectiveUser,
       session.familyId,
       meta,
+      { twoFactorVerified: Boolean(session.twoFactorVerified) },
     );
     await sessions.update(session._id || session.id, {
       replacedBySessionId: nextSession._id || nextSession.id,
@@ -337,11 +356,27 @@ function createAuthService({
 
     if (userRepository.findByGoogleId) {
       const byGoogleId = await userRepository.findByGoogleId(profile.googleId);
-      if (byGoogleId) return signIn(byGoogleId, meta);
+      if (byGoogleId) {
+        if (byGoogleId.role && byGoogleId.role !== 'merchant') {
+          throw new AppError(
+            403,
+            'Admin accounts must sign in through the admin login',
+            'ADMIN_LOGIN_REQUIRED',
+          );
+        }
+        return signIn(byGoogleId, meta);
+      }
     }
 
     const existing = await userRepository.findByEmail(profile.email);
     if (existing) {
+      if (existing.role && existing.role !== 'merchant') {
+        throw new AppError(
+          403,
+          'Admin accounts must sign in through the admin login',
+          'ADMIN_LOGIN_REQUIRED',
+        );
+      }
       if (!existing.emailVerified) {
         throw new AppError(
           409,
@@ -464,6 +499,11 @@ function createAuthService({
     googleCallback,
     forgotPassword,
     resetPassword,
+    // Shared with the admin service (S1-56) so admin sessions use exactly
+    // the same session/refresh machinery as merchant sessions.
+    signIn,
+    comparePassword: compare,
+    hashPassword: hash,
     userRepository,
     sessionRepository: sessions,
     loginAttempts: attempts,
@@ -477,6 +517,7 @@ function publicUser(user) {
     email: user.email,
     role: user.role || 'merchant',
     emailVerified: Boolean(user.emailVerified),
+    twoFactorEnabled: Boolean(user.totpEnabled),
     authProvider: user.authProvider || 'local',
     termsAcceptedAt: user.termsAcceptedAt,
     termsVersion: user.termsVersion,

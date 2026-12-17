@@ -17,12 +17,15 @@ function accessSecret() {
   return secret;
 }
 
-function issueAccessToken(user, session) {
+function issueAccessToken(user, session, { twoFactorVerified = false } = {}) {
   const payload = {
     sub: String(user._id || user.id),
     role: user.role || 'merchant',
     type: 'access',
     tokenVersion: user.tokenVersion || 0,
+    // Admin routes require this claim (S1-54/S1-56); only a session that
+    // passed TOTP 2FA at admin login (or 2FA enrolment) carries it.
+    twoFactorVerified: twoFactorVerified === true,
   };
   if (session) {
     payload.sid = String(session._id || session.id);
@@ -37,6 +40,32 @@ function verifyAccessToken(token) {
   const payload = jwt.verify(token, accessSecret());
   if (payload.type && payload.type !== 'access') {
     throw new Error('Not an access token');
+  }
+  return payload;
+}
+
+// Limited enrolment token (S1-56): issued by admin login when the admin has
+// proved the password but not yet enrolled in mandatory TOTP 2FA. Its type
+// is not 'access', so verifyAccessToken (and therefore every normal route)
+// rejects it; only the 2FA enrolment endpoints accept it, for 10 minutes.
+function issueEnrolmentToken(user) {
+  return jwt.sign(
+    {
+      sub: String(user._id || user.id),
+      role: user.role || 'merchant',
+      type: 'totp_enrolment',
+      scope: 'totp_enrolment',
+      tokenVersion: user.tokenVersion || 0,
+    },
+    accessSecret(),
+    { expiresIn: '10m' },
+  );
+}
+
+function verifyEnrolmentToken(token) {
+  const payload = jwt.verify(token, accessSecret());
+  if (payload.type !== 'totp_enrolment') {
+    throw new Error('Not a TOTP enrolment token');
   }
   return payload;
 }
@@ -82,6 +111,8 @@ module.exports = {
   issueTokens,
   issueAccessToken,
   verifyAccessToken,
+  issueEnrolmentToken,
+  verifyEnrolmentToken,
   generateRefreshToken,
   hashRefreshToken,
   refreshTokenTtlMs,
