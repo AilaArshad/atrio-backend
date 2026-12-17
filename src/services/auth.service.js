@@ -388,18 +388,46 @@ function createAuthService({
     return { message: 'Session revoked successfully' };
   }
 
-  function getGoogleAuthUrl({ termsAccepted } = {}) {
-    return google.getAuthorizationUrl({ termsAccepted: termsAccepted === true });
+  // RA-03 registration (default) vs RA-05 login (S1-27): the mode is chosen
+  // at initiation and carried in the signed OAuth state, so the callback
+  // cannot be switched between modes by editing its query string.
+  function normalizeGoogleMode(mode) {
+    if (mode === undefined || mode === null || mode === '' || mode === 'register') {
+      return 'register';
+    }
+    if (mode === 'login') return 'login';
+    throw new AppError(
+      400,
+      'Invalid Google sign-in mode; use mode=login or omit it to register',
+      'VALIDATION_ERROR',
+    );
   }
 
-  // Google callback + account linking (RA-03, S1-19/S1-20, D-09):
-  // - Google email must be verified by Google.
-  // - Same verified email links Google to the existing verified account.
+  function getGoogleAuthUrl({ termsAccepted, mode } = {}) {
+    return google.getAuthorizationUrl({
+      termsAccepted: termsAccepted === true,
+      mode: normalizeGoogleMode(mode),
+    });
+  }
+
+  // Google callback + account linking (RA-03 S1-19/S1-20 registration,
+  // RA-05 S1-27..S1-29 login, D-09). Mode comes from the signed state
+  // (default 'register' for callbacks started before modes existed):
+  // - Google email must be verified by Google (both modes).
+  // - An already-linked googleId signs its merchant in (both modes).
+  // - Same verified email as an existing VERIFIED account links Google to
+  //   that account and signs in (both modes; D-09 same-verified-email rule).
   // - An existing UNVERIFIED account is never silently merged: refused.
-  // - A new account is created only when terms were accepted.
+  // - Registration mode only: a new account is created when terms were
+  //   accepted. Login mode NEVER creates an account: an unlinked Google
+  //   identity (no account, or only an unverified one) is refused with
+  //   409 GOOGLE_NOT_LINKED directing the merchant to register first.
+  // - Admin/support accounts are refused in both modes
+  //   (403 ADMIN_LOGIN_REQUIRED; mandatory-TOTP admin login only).
   async function googleCallback({ code, state, termsAccepted } = {}, meta = {}) {
     if (!code) throw new AppError(400, 'Authorization code is required', 'VALIDATION_ERROR');
     const stateData = google.decodeState(state);
+    const mode = stateData.mode === 'login' ? 'login' : 'register';
     const terms = termsAccepted === true || stateData.termsAccepted === true;
     const profile = await google.fetchProfile(code);
     if (!profile.emailVerified) {
@@ -430,6 +458,14 @@ function createAuthService({
         );
       }
       if (!existing.emailVerified) {
+        if (mode === 'login') {
+          throw new AppError(
+            409,
+            'This Google account is not linked to a verified Atrio account. ' +
+              'Register first, or verify your existing account and link Google.',
+            'GOOGLE_NOT_LINKED',
+          );
+        }
         throw new AppError(
           409,
           'An unverified account with this email already exists; ' +
@@ -452,6 +488,15 @@ function createAuthService({
       return signIn(linked, meta);
     }
 
+    if (mode === 'login') {
+      // RA-05: login never creates an account, even with terms accepted.
+      throw new AppError(
+        409,
+        'This Google account is not linked to an Atrio account. ' +
+          'Register first, then sign in with Google.',
+        'GOOGLE_NOT_LINKED',
+      );
+    }
     if (!terms) {
       throw new AppError(400, 'Terms acceptance is required', 'TERMS_REQUIRED');
     }
