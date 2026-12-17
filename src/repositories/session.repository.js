@@ -11,6 +11,8 @@ const Session = require('../models/Session');
 //   revokeIfActive(id, data)              -> session | null (null if already revoked)
 //   revokeFamily(familyId, data)          -> number of sessions newly revoked
 //   revokeAllForUser(userId, data)        -> number of sessions newly revoked
+//   listActiveForUser(userId, now)        -> active (not revoked, not expired)
+//                                            sessions, most recently used first
 function createMongooseSessionRepository(model = Session) {
   return {
     async create(data) {
@@ -62,6 +64,15 @@ function createMongooseSessionRepository(model = Session) {
     async revokeAllForUser(userId, data) {
       const result = await model.updateMany({ user: userId, revoked: false }, { $set: data });
       return result.modifiedCount || 0;
+    },
+    // Active sessions for the sessions list (S1-35): one record per session
+    // family, because rotation revokes the previous record in the family.
+    // refreshTokenHash stays hidden (select: false on the schema).
+    async listActiveForUser(userId, now = new Date()) {
+      return model
+        .find({ user: userId, revoked: false, expiresAt: { $gt: now } })
+        .sort({ lastUsedAt: -1, createdAt: -1 })
+        .lean();
     },
   };
 }
@@ -129,6 +140,18 @@ function createInMemorySessionRepository() {
         }
       }
       return count;
+    },
+    async listActiveForUser(userId, now = new Date()) {
+      return [...sessions.values()]
+        .filter(
+          (s) =>
+            String(s.user) === String(userId) &&
+            !s.revoked &&
+            new Date(s.expiresAt).getTime() > now.getTime(),
+        )
+        .sort(
+          (a, b) => new Date(b.lastUsedAt || b.createdAt) - new Date(a.lastUsedAt || a.createdAt),
+        );
     },
   };
 }

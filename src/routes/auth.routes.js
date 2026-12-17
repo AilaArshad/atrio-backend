@@ -38,6 +38,8 @@ function createAuthRoutes(authService, userRepository, sessionRepository, { logi
   router.post('/login', createLoginRateLimit(attempts), controller.login);
   router.post('/refresh', controller.refresh);
   router.post('/logout', requireAuth, controller.logout);
+  router.get('/sessions', requireAuth, controller.listSessions);
+  router.delete('/sessions/:id', requireAuth, controller.revokeSession);
   router.get('/verify-email', controller.verifyEmail);
   router.post('/resend-verification', controller.resendVerification);
   router.get('/google', controller.google);

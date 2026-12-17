@@ -317,6 +317,49 @@ function createAuthService({
     return { message: 'Logged out successfully' };
   }
 
+  // Sessions list (S1-35, RA-07): the caller's active sessions only, one
+  // per session family (rotation revokes the previous record). The current
+  // session is the one the access token was issued for; matching by family
+  // keeps the flag correct even if the token predates the latest rotation.
+  // Never exposes the refresh token hash or other users' sessions.
+  async function listSessions({ userId, sessionId, familyId } = {}) {
+    const active = sessions.listActiveForUser
+      ? await sessions.listActiveForUser(userId, now())
+      : [];
+    return {
+      sessions: active.map((session) => ({
+        id: String(session._id || session.id),
+        createdAt: session.createdAt || null,
+        lastUsedAt: session.lastUsedAt || null,
+        expiresAt: session.expiresAt || null,
+        userAgent: session.userAgent || null,
+        ip: session.ip || null,
+        current: Boolean(
+          (familyId && session.familyId === familyId) ||
+          (sessionId && String(session._id || session.id) === String(sessionId)),
+        ),
+      })),
+    };
+  }
+
+  // Revoke one session (S1-36, RA-07): revokes the target session's whole
+  // family, so its current refresh token is refused afterwards. Revoking
+  // the current session is equivalent to logout. Only the caller's own
+  // sessions can be revoked: another user's session id and an unknown id
+  // get the same generic 404, so existence is never leaked across accounts.
+  async function revokeSession({ userId, targetSessionId } = {}) {
+    const session = targetSessionId ? await sessions.findById(targetSessionId) : null;
+    if (!session || String(session.user) !== String(userId)) {
+      throw new AppError(404, 'Session not found', 'SESSION_NOT_FOUND');
+    }
+    await sessions.revokeFamily(session.familyId, {
+      revoked: true,
+      revokedAt: now(),
+      revokedReason: 'session_revoked',
+    });
+    return { message: 'Session revoked successfully' };
+  }
+
   function getGoogleAuthUrl({ termsAccepted } = {}) {
     return google.getAuthorizationUrl({ termsAccepted: termsAccepted === true });
   }
@@ -458,6 +501,8 @@ function createAuthService({
     login,
     refresh,
     logout,
+    listSessions,
+    revokeSession,
     verifyEmail,
     resendVerification,
     getGoogleAuthUrl,
