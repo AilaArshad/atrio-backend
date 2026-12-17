@@ -7,10 +7,14 @@ const { createInMemorySessionRepository } = require('../repositories/session.rep
 const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
 const { createLoginAttemptService, lockedError } = require('./loginAttempt.service');
+const {
+  createInMemorySupportInviteRepository,
+} = require('../repositories/supportInvite.repository');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000; // 1 hour (RA-06)
+const SUPPORT_INVITE_TTL_MS = Number(process.env.SUPPORT_INVITE_TTL_HOURS || 48) * 60 * 60 * 1000; // 48 hours
 
 function normalizeEmail(email) {
   return String(email || '')
@@ -57,6 +61,7 @@ function createAuthService({
   mailService,
   googleService,
   loginAttempts,
+  supportInviteRepository,
   logger = console,
   now = () => new Date(),
 }) {
@@ -74,6 +79,10 @@ function createAuthService({
   // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
   // supply a fake clock / config and reset state between cases.
   const attempts = loginAttempts || createLoginAttemptService();
+  // Support invites (S1-44..S1-47). Routes inject the Mongoose repository;
+  // the in-memory fallback keeps the service usable standalone, mirroring
+  // the session repository pattern above.
+  const supportInvites = supportInviteRepository || createInMemorySupportInviteRepository();
 
   // Creates a server-side session and the refresh token bound to it. Only
   // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
@@ -531,6 +540,98 @@ function createAuthService({
     return { message: 'Password has been reset. Please sign in with your new password.' };
   }
 
+  // S1-44..S1-47: a Super Admin invites a platform-support account by
+  // email. This is the ONLY way a support account comes to exist — there
+  // is deliberately no public support registration endpoint. The invite is
+  // a single-use token valid 48 hours; only its SHA-256 hash is stored and
+  // a fresh invite supersedes any pending one for the same email. Mail
+  // failure (Brevo paused) is logged, never fatal.
+  async function createSupportInvite(input = {}, actor = {}) {
+    if (!actor || actor.role !== 'super_admin') {
+      throw new AppError(403, 'You do not have permission to do this', 'FORBIDDEN');
+    }
+    const email = normalizeEmail(input.email);
+    if (!EMAIL_RE.test(email)) {
+      throw new AppError(400, 'A valid email is required', 'VALIDATION_ERROR');
+    }
+    const existing = await userRepository.findByEmail(email);
+    if (existing) {
+      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(now().getTime() + SUPPORT_INVITE_TTL_MS);
+    await supportInvites.revokePendingForEmail(email, now());
+    await supportInvites.create({
+      email,
+      role: 'platform_support',
+      tokenHash: hashToken(token),
+      expiresAt,
+      invitedBy: actor._id || actor.id || null,
+    });
+    try {
+      if (mail.sendSupportInviteEmail) {
+        await mail.sendSupportInviteEmail({ to: email, token });
+      }
+    } catch (err) {
+      logger.error('Support invite email failed:', err.message);
+    }
+    return {
+      email,
+      role: 'platform_support',
+      expiresAt,
+      message: 'Support invite sent. The link is valid for 48 hours and can be used once.',
+    };
+  }
+
+  // S1-44..S1-47: the invitee sets their own password (same rules as
+  // registration). Unknown, expired and reused tokens get one generic
+  // refusal; a rejected password does not consume the token. The account
+  // is created emailVerified (the invite proved mailbox control) and must
+  // enrol TOTP 2FA before any full sign-in, so accept returns only a
+  // short-lived enrolment token, never a session.
+  async function acceptSupportInvite(input = {}) {
+    const name = String(input.name || '').trim();
+    const password = String(input.password || '');
+    const confirmPassword = String(input.confirmPassword || '');
+    const errors = [];
+    if (!name) errors.push('Name is required');
+    errors.push(...validatePassword(password, confirmPassword));
+    if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    const invalid = () =>
+      new AppError(400, 'Invite link is invalid or has expired', 'INVALID_INVITE_TOKEN');
+    const token = String(input.token || '');
+    if (!token) throw invalid();
+    const invite = await supportInvites.findByTokenHash(hashToken(token));
+    if (!invite || invite.usedAt || invite.revokedAt) throw invalid();
+    if (new Date(invite.expiresAt).getTime() <= now().getTime()) throw invalid();
+    const existing = await userRepository.findByEmail(invite.email);
+    if (existing) {
+      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+    }
+    // Atomic single-use claim: a concurrent accept with the same token
+    // loses here and gets the generic refusal.
+    const claimed = await supportInvites.claim(invite._id || invite.id, now());
+    if (!claimed) throw invalid();
+    const user = await userRepository.create({
+      name,
+      email: invite.email,
+      passwordHash: await hash(password),
+      role: 'platform_support',
+      emailVerified: true,
+      authProvider: 'local',
+      totpEnabled: false,
+      tokenVersion: 0,
+      termsAcceptedAt: now(),
+      termsVersion: CURRENT_TERMS_VERSION,
+    });
+    return {
+      user: publicUser(user),
+      totpEnrolmentRequired: true,
+      enrolmentToken: tokenSvc.issueEnrolmentToken(user),
+      message: 'Account created. Enrol two-factor authentication to finish signing in.',
+    };
+  }
+
   return {
     register,
     login,
@@ -544,12 +645,15 @@ function createAuthService({
     googleCallback,
     forgotPassword,
     resetPassword,
+    createSupportInvite,
+    acceptSupportInvite,
     // Shared with the admin service (S1-56) so admin sessions use exactly
     // the same session/refresh machinery as merchant sessions.
     signIn,
     comparePassword: compare,
     hashPassword: hash,
     userRepository,
+    supportInviteRepository: supportInvites,
     sessionRepository: sessions,
     loginAttempts: attempts,
   };
@@ -562,6 +666,7 @@ function publicUser(user) {
     email: user.email,
     role: user.role || 'merchant',
     emailVerified: Boolean(user.emailVerified),
+    totpEnabled: Boolean(user.totpEnabled),
     twoFactorEnabled: Boolean(user.totpEnabled),
     authProvider: user.authProvider || 'local',
     termsAcceptedAt: user.termsAcceptedAt,
@@ -577,4 +682,5 @@ module.exports = {
   CURRENT_TERMS_VERSION,
   hashToken,
   PASSWORD_RESET_TTL_MS,
+  SUPPORT_INVITE_TTL_MS,
 };

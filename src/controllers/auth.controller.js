@@ -11,7 +11,7 @@ function requestMeta(req) {
   };
 }
 
-function createAuthController(authService) {
+function createAuthController(authService, adminService) {
   async function register(req, res, next) {
     try {
       const user = await authService.register(req.body || {});
@@ -141,6 +141,41 @@ function createAuthController(authService) {
     }
   }
 
+  // Platform-support invite accept (S1-44..S1-47). No public support
+  // registration exists; this is reachable only with an invite token.
+  async function acceptSupportInvite(req, res, next) {
+    try {
+      const result = await authService.acceptSupportInvite(req.body || {});
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // Support TOTP enrolment aliases: same enrolment-token flow and shared
+  // admin service as /api/admin/auth/2fa/* (one TOTP implementation).
+  async function enrolSupportTotp(req, res, next) {
+    try {
+      const result = await adminService.enrolTotp(req.user);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function verifySupportTotp(req, res, next) {
+    try {
+      const result = await adminService.verifyTotpEnrolment(
+        req.user,
+        req.body || {},
+        requestMeta(req),
+      );
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   // Behind requireAuth; also proves pre-reset tokens are rejected.
   async function me(req, res) {
     res.status(200).json({ user: publicUser(req.user) });
@@ -159,6 +194,9 @@ function createAuthController(authService) {
     googleCallback,
     forgotPassword,
     resetPassword,
+    acceptSupportInvite,
+    enrolSupportTotp,
+    verifySupportTotp,
     me,
   };
 }

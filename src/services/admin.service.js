@@ -87,6 +87,7 @@ function createAdminService({
       attempts.recordSuccess(email, meta.ip);
       return {
         enrolmentRequired: true,
+        totpEnrolmentRequired: true,
         twoFactorEnrolmentRequired: true,
         enrolmentToken: tokens.issueEnrolmentToken(user),
         tokenType: 'Bearer',
@@ -153,9 +154,11 @@ function createAdminService({
       totpPendingSecretEncrypted: totpService.encryptTotpSecret(secret, { logger }),
     });
     const issuer = process.env.TOTP_ISSUER || 'Atrio';
+    const otpauthUri = totpService.otpauthUri({ secret, account: account.email, issuer });
     return {
       secret,
-      otpauthUri: totpService.otpauthUri({ secret, account: account.email, issuer }),
+      otpauthUri,
+      otpauthUrl: otpauthUri,
       issuer,
       account: account.email,
     };
@@ -201,7 +204,13 @@ function createAdminService({
       })) || account;
     const sessionUser = { ...account, ...updated, totpEnabled: true };
     const result = await authService.signIn(sessionUser, meta, { twoFactorVerified: true });
-    return { ...result, twoFactorEnabled: true, twoFactorVerified: true, recoveryCodes };
+    return {
+      ...result,
+      totpEnabled: true,
+      twoFactorEnabled: true,
+      twoFactorVerified: true,
+      recoveryCodes,
+    };
   }
 
   return { adminLogin, enrolTotp, verifyTotpEnrolment, userRepository, loginAttempts: attempts };
