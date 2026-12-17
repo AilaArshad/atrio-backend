@@ -18,6 +18,8 @@ const userSchema = new mongoose.Schema(
       default: 'merchant',
     },
     emailVerified: { type: Boolean, default: false },
+    emailVerificationTokenHash: { type: String, default: null, select: false },
+    emailVerificationExpiresAt: { type: Date, default: null },
     termsAcceptedAt: { type: Date, required: true },
     termsVersion: { type: String, required: true },
   },
