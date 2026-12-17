@@ -96,6 +96,42 @@ valid until its short expiry, but it can no longer be refreshed.
 - `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
   reset
 
+## GET /api/auth/sessions (RA-07, S1-35)
+
+Auth: `Authorization: Bearer <accessToken>` required.
+
+Lists the caller's own active sessions only (not revoked, not expired),
+most recently used first. There is one entry per session family (device /
+sign-in): refresh rotation replaces the session record inside the family,
+so `id` and `createdAt` refer to the family's current record and change
+after a refresh. `userAgent` and `ip` are captured at login and refreshed
+on each token refresh (`null` when unknown). The refresh token hash is
+never returned.
+
+- `200 { sessions: [{ id, createdAt, lastUsedAt, expiresAt, userAgent, ip, current }] }`
+  — `current: true` marks the session family the presented access token
+  was issued for (exactly one entry, unless that session was already
+  revoked or expired).
+- `401 UNAUTHORIZED` — no bearer token
+- `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
+  reset
+
+## DELETE /api/auth/sessions/:id (RA-07, S1-36)
+
+Auth: `Authorization: Bearer <accessToken>` required. `:id` is a session
+`id` from `GET /api/auth/sessions`.
+
+Revokes that session's whole family: its current refresh token (and any
+other token from the family) is refused afterwards, while the caller's
+other sessions keep working. Revoking the current session is equivalent
+to logout. Only the caller's own sessions can be revoked.
+
+- `200 { message: "Session revoked successfully" }`
+- `401 UNAUTHORIZED` / `401 INVALID_TOKEN` — as above
+- `404 SESSION_NOT_FOUND` — generic "Session not found" for an unknown id
+  AND for another user's session id, so session existence is never leaked
+  across accounts.
+
 ## GET /api/auth/verify-email?token=<token> (RA-01, S1-13)
 
 Single-use, expiring (24h default) verification link. Only the token hash is

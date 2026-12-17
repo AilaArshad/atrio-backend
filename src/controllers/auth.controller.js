@@ -53,6 +53,31 @@ function createAuthController(authService) {
     }
   }
 
+  async function listSessions(req, res, next) {
+    try {
+      const result = await authService.listSessions({
+        userId: req.user && (req.user._id || req.user.id),
+        sessionId: (req.auth && req.auth.sid) || (req.user && req.user.sessionId),
+        familyId: (req.auth && req.auth.familyId) || (req.user && req.user.familyId),
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function revokeSession(req, res, next) {
+    try {
+      const result = await authService.revokeSession({
+        userId: req.user && (req.user._id || req.user.id),
+        targetSessionId: req.params.id,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   async function verifyEmail(req, res, next) {
     try {
       const result = await authService.verifyEmail(req.query.token);
@@ -126,6 +151,8 @@ function createAuthController(authService) {
     login,
     refresh,
     logout,
+    listSessions,
+    revokeSession,
     verifyEmail,
     resendVerification,
     google,

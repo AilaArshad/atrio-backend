@@ -23,7 +23,7 @@ const sessionSchema = new mongoose.Schema(
     revokedAt: { type: Date, default: null },
     revokedReason: {
       type: String,
-      enum: ['rotated', 'logout', 'reuse_detected', 'password_reset', null],
+      enum: ['rotated', 'logout', 'reuse_detected', 'password_reset', 'session_revoked', null],
       default: null,
     },
     replacedBySessionId: {

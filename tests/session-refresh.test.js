@@ -25,6 +25,12 @@ function fakeUserRepository() {
       delete rest.passwordHash;
       return rest;
     },
+    async update(id, data) {
+      const user = [...users.values()].find((u) => String(u._id) === String(id));
+      if (!user) return null;
+      Object.assign(user, data);
+      return user;
+    },
   };
 }
 
