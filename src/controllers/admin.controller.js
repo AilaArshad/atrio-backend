@@ -1,4 +1,5 @@
 const { publicUser } = require('../services/auth.service');
+const AppError = require('../utils/AppError');
 
 function requestMeta(req) {
   return {
@@ -39,6 +40,45 @@ function createAdminController(adminService, authService) {
     }
   }
 
+  // Support sign-in (S1-49): platform_support only, password + mandatory
+  // TOTP. Unenrolled: 403 limited state with enrolment token, no session.
+  async function supportLogin(req, res, next) {
+    try {
+      const result = await adminService.supportLogin(req.body || {}, requestMeta(req));
+      if (result.enrolmentRequired) {
+        return res.status(403).json({
+          ...result,
+          error: {
+            message: 'Two-factor enrolment is required before signing in',
+            code: 'TOTP_ENROLMENT_REQUIRED',
+          },
+        });
+      }
+      return res.status(200).json(result);
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  // platform_support + super_admin (read-only status visibility for support).
+  async function status(req, res) {
+    res.status(200).json({
+      status: 'ok',
+      service: 'atrio-backend',
+      deployment: { status: 'unknown', note: 'Deployment status arrives with the AD epic' },
+      audit: { status: 'unknown', note: 'Audit status arrives with the AD epic' },
+    });
+  }
+
+  // super_admin only; operation itself is AD-epic work (guard is S1-50/51).
+  async function suspendStore(req, res, next) {
+    next(new AppError(501, 'Store suspension is not implemented yet', 'NOT_IMPLEMENTED'));
+  }
+
+  async function updatePlan(req, res, next) {
+    next(new AppError(501, 'Plan changes are not implemented yet', 'NOT_IMPLEMENTED'));
+  }
+
   // Super Admin only (requireRole + 2FA in routes); service re-checks role.
   async function createSupportInvite(req, res, next) {
     try {
@@ -55,7 +95,17 @@ function createAdminController(adminService, authService) {
     res.status(200).json({ user: publicUser(req.user) });
   }
 
-  return { login, enrolTotp, verifyTotp, createSupportInvite, me };
+  return {
+    login,
+    supportLogin,
+    enrolTotp,
+    verifyTotp,
+    createSupportInvite,
+    status,
+    suspendStore,
+    updatePlan,
+    me,
+  };
 }
 
 module.exports = { createAdminController };

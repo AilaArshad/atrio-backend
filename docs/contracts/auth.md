@@ -424,3 +424,39 @@ service; enrolment stores the pending secret encrypted
 (`totpPendingSecretEncrypted`) and verify promotes it to
 `totpSecretEncrypted` with `totpEnabled: true` / `totpEnrolledAt`.
 Invite creation requires a 2FA-verified `super_admin` session.
+
+## POST /api/admin/auth/support-login (S1-49/S1-50/S1-51)
+
+Support sign-in. Request: `{ email, password, totpCode }`.
+
+- `platform_support` accounts ONLY. Merchant and `super_admin` credentials
+  are refused with the same generic `401 INVALID_CREDENTIALS`
+  ("Invalid email or password") as a wrong password or unknown email, and
+  count as lockout failures identically (same progressive lockout as login).
+- TOTP is MANDATORY (D-09; RFC 6238, 6 digits, 30s step, ±1 drift), using
+  the shared `totp.service` and User fields `totpSecretEncrypted` /
+  `totpEnabled` / `totpEnrolledAt`. Missing/wrong/malformed codes:
+  `401 INVALID_TOTP`, counted as lockout failures, no session issued.
+- Password correct but TOTP not yet enrolled: `403` with
+  `{ enrolmentRequired: true, enrolmentToken, user, error: { code: "TOTP_ENROLMENT_REQUIRED" } }`
+  — no access/refresh tokens; the enrolment token works only on the 2FA
+  enrolment endpoints (`/api/admin/auth/2fa/*`, `/api/auth/support/2fa/*`).
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer" }` — same
+  session shape as merchant/admin login (rotating refresh, 2FA-verified).
+- No Google sign-in for support/admin: no `/api/admin/auth/google`
+  endpoint, Google callback and merchant `POST /api/auth/login` refuse
+  `super_admin` / `platform_support` with `403 ADMIN_LOGIN_REQUIRED`.
+
+### Admin role restrictions (S1-50/S1-51)
+
+Auth: Bearer access token from a 2FA-verified session; stored role checked
+by `requireRole` (`403 FORBIDDEN`, `401` unauthenticated).
+
+| Route                                            | platform_support | super_admin | merchant |
+| ------------------------------------------------ | ---------------- | ----------- | -------- |
+| `GET /api/admin/status` (deployment/audit stubs) | 200              | 200         | 403      |
+| `POST /api/admin/stores/:id/suspend`             | 403              | 501 stub    | 403      |
+| `PUT /api/admin/plans/:id`                       | 403              | 501 stub    | 403      |
+
+Suspend/plan handlers are guard-only stubs (`501 NOT_IMPLEMENTED` for
+super_admin) until the AD epic, behind these same guards.
