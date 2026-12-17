@@ -7,9 +7,10 @@ const mongoose = require('mongoose');
 // a rotated token again is treated as theft and revokes the whole family.
 const sessionSchema = new mongoose.Schema(
   {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-    familyId: { type: String, required: true, index: true },
-    refreshTokenHash: { type: String, required: true, unique: true, index: true, select: false },
+    user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    familyId: { type: String, required: true },
+    // unique creates the lookup index for refresh-by-hash; no duplicate index.
+    refreshTokenHash: { type: String, required: true, unique: true, select: false },
     expiresAt: { type: Date, required: true, index: true },
     // User tokenVersion at issue time. A password reset increments the
     // user's version (and revokes all sessions), so pre-reset refresh
@@ -19,7 +20,7 @@ const sessionSchema = new mongoose.Schema(
     // refresh preserves it so rotated admin tokens keep the claim, and
     // merchant sessions can never gain it by refreshing.
     twoFactorVerified: { type: Boolean, default: false },
-    revoked: { type: Boolean, default: false, index: true },
+    revoked: { type: Boolean, default: false },
     revokedAt: { type: Date, default: null },
     revokedReason: {
       type: String,
@@ -37,5 +38,17 @@ const sessionSchema = new mongoose.Schema(
   },
   { timestamps: true },
 );
+
+// Compound indexes matched to the repository queries (S1-4 audit, see
+// docs/database-schema.md). Single-field user/familyId/revoked indexes
+// would be redundant prefixes of these, so they are not declared.
+// - Sessions list + revoke-all-for-user: filter by owner (and revoked),
+//   list sorts most-recently-used first.
+// - Revoke-family (rotation reuse, logout, session revoke): family + active.
+sessionSchema.index({ user: 1, revoked: 1, lastUsedAt: -1 });
+sessionSchema.index({ familyId: 1, revoked: 1 });
+// expiresAt keeps its single-field index for expiry cleanup scans. It is
+// deliberately NOT a TTL index: rotated/revoked records must survive until
+// expiry so presenting a rotated token again is detected as reuse.
 
 module.exports = mongoose.models.Session || mongoose.model('Session', sessionSchema);

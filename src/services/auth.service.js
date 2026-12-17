@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const AppError = require('../utils/AppError');
+const { assertOwnership, isOwner } = require('../middleware/ownership');
 const { isCommonPassword } = require('../utils/commonPasswords');
 const tokenService = require('./token.service');
 const { createInMemorySessionRepository } = require('../repositories/session.repository');
@@ -353,7 +354,7 @@ function createAuthService({
     const families = new Set();
     if (sessionId) {
       const session = await sessions.findById(sessionId);
-      if (session && String(session.user) === String(userId)) families.add(session.familyId);
+      if (isOwner(userId, session)) families.add(session.familyId);
       else if (!session && familyId) families.add(familyId);
     } else if (familyId) {
       families.add(familyId);
@@ -362,7 +363,7 @@ function createAuthService({
       const session = await sessions.findByRefreshTokenHash(
         tokenSvc.hashRefreshToken(String(refreshToken)),
       );
-      if (session && String(session.user) === String(userId)) families.add(session.familyId);
+      if (isOwner(userId, session)) families.add(session.familyId);
     }
     for (const family of families) {
       await sessions.revokeFamily(family, {
@@ -406,9 +407,9 @@ function createAuthService({
   // get the same generic 404, so existence is never leaked across accounts.
   async function revokeSession({ userId, targetSessionId } = {}) {
     const session = targetSessionId ? await sessions.findById(targetSessionId) : null;
-    if (!session || String(session.user) !== String(userId)) {
-      throw new AppError(404, 'Session not found', 'SESSION_NOT_FOUND');
-    }
+    // S1-5 tenant isolation: another account's session id gets the same
+    // generic 404 as an unknown id (see docs/tenant-isolation.md).
+    assertOwnership(userId, session, { resourceName: 'Session', code: 'SESSION_NOT_FOUND' });
     await sessions.revokeFamily(session.familyId, {
       revoked: true,
       revokedAt: now(),

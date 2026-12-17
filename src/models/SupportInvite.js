@@ -11,11 +11,12 @@ const supportInviteSchema = new mongoose.Schema(
       required: true,
       lowercase: true,
       trim: true,
-      index: true,
     },
     role: { type: String, enum: ['platform_support'], default: 'platform_support' },
     tokenHash: { type: String, required: true, unique: true, select: false },
-    expiresAt: { type: Date, required: true },
+    // Indexed for expiry cleanup scans; not TTL, used/revoked invites are
+    // kept as the audit trail of who was invited (S1-4).
+    expiresAt: { type: Date, required: true, index: true },
     // Set when the invite is accepted (single-use) or superseded by a newer
     // invite for the same email (revokedAt); either makes the token dead.
     usedAt: { type: Date, default: null },
@@ -24,6 +25,12 @@ const supportInviteSchema = new mongoose.Schema(
   },
   { timestamps: true },
 );
+
+// Superseding a pending invite queries by email + still-pending state
+// (revokePendingForEmail); the email prefix also serves plain email
+// lookups, so no single-field email index is declared (S1-4).
+// tokenHash unique above creates the accept-by-token lookup index.
+supportInviteSchema.index({ email: 1, usedAt: 1, revokedAt: 1 });
 
 module.exports =
   mongoose.models.SupportInvite || mongoose.model('SupportInvite', supportInviteSchema);
