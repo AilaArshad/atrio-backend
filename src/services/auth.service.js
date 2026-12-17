@@ -6,7 +6,11 @@ const tokenService = require('./token.service');
 const { createInMemorySessionRepository } = require('../repositories/session.repository');
 const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
-const { createLoginAttemptService, lockedError } = require('./loginAttempt.service');
+const {
+  createLoginAttemptService,
+  lockedError,
+  rateLimitedError,
+} = require('./loginAttempt.service');
 const {
   createInMemorySupportInviteRepository,
 } = require('../repositories/supportInvite.repository');
@@ -79,6 +83,25 @@ function createAuthService({
   // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
   // supply a fake clock / config and reset state between cases.
   const attempts = loginAttempts || createLoginAttemptService();
+
+  // Rate limiting beyond login (S1-41, RA-08), reusing the loginAttempt
+  // tracker with purpose-namespaced identifiers so endpoints throttle
+  // independently: e.g. forgot-password spam for an email never locks that
+  // account's login (bare-email key), and token guessing is throttled per IP.
+  // Same threshold/schedule config as login (LOGIN_MAX_FAILED_ATTEMPTS /
+  // LOGIN_LOCKOUT_DURATIONS_SECONDS).
+  function assertNotThrottled(identifier, ip) {
+    const lock = attempts.check(identifier, ip);
+    if (lock.locked) throw rateLimitedError(lock.retryAfterSeconds);
+  }
+
+  // Records a failed credential/token attempt; the failure that reaches the
+  // threshold is itself answered 429 (like login), earlier ones keep their
+  // usual generic refusal.
+  function recordThrottledFailure(identifier, ip) {
+    const after = attempts.recordFailure(identifier, ip);
+    if (after.locked) throw rateLimitedError(after.retryAfterSeconds);
+  }
   // Support invites (S1-44..S1-47). Routes inject the Mongoose repository;
   // the in-memory fallback keeps the service usable standalone, mirroring
   // the session repository pattern above.
@@ -142,11 +165,17 @@ function createAuthService({
     await mail.sendVerificationEmail({ to: user.email, name: user.name, token });
   }
 
-  async function register(input = {}) {
+  async function register(input = {}, meta = {}) {
     const { errors, name, email, password } = validateRegistration(input);
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    // S1-41: repeated registration attempts for the same email+IP (the
+    // duplicate-email probe) throttle like login failures. Validation errors
+    // above are not counted: they reveal nothing about the account.
+    const throttleKey = `register:${email}`;
+    assertNotThrottled(throttleKey, meta.ip);
     const existing = await userRepository.findByEmail(email);
     if (existing) {
+      recordThrottledFailure(throttleKey, meta.ip);
       throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
     }
     const user = await userRepository.create({
@@ -167,20 +196,29 @@ function createAuthService({
     } catch (err) {
       logger.error('Verification email failed after registration:', err.message);
     }
+    attempts.recordSuccess(throttleKey, meta.ip);
     return publicUser(user);
   }
 
-  async function verifyEmail(token) {
-    const invalid = () =>
-      new AppError(
+  async function verifyEmail(token, meta = {}) {
+    // S1-41: token guessing throttled per IP. While locked, even a valid
+    // token gets the generic 429 before any lookup, so the response never
+    // reveals whether the presented token was valid.
+    const throttleKey = 'verify-email-token';
+    assertNotThrottled(throttleKey, meta.ip);
+    const invalid = () => {
+      recordThrottledFailure(throttleKey, meta.ip);
+      return new AppError(
         400,
         'Verification link is invalid or has expired',
         'INVALID_VERIFICATION_TOKEN',
       );
+    };
     if (!token) throw invalid();
     const user = await userRepository.findByVerificationTokenHash(hashToken(token));
     if (!user || !user.emailVerificationExpiresAt) throw invalid();
     if (new Date(user.emailVerificationExpiresAt).getTime() < now().getTime()) throw invalid();
+    attempts.recordSuccess(throttleKey, meta.ip);
     await userRepository.update(user._id || user.id, {
       emailVerified: true,
       emailVerificationTokenHash: null,
@@ -189,14 +227,23 @@ function createAuthService({
     return { email: user.email, emailVerified: true };
   }
 
-  async function resendVerification(input = {}) {
+  async function resendVerification(input = {}, meta = {}) {
     const email = normalizeEmail(input.email);
-    const user = email ? await userRepository.findByEmail(email) : null;
-    if (user && !user.emailVerified) {
-      try {
-        await issueVerification(user);
-      } catch (err) {
-        logger.error('Verification email resend failed:', err.message);
+    // S1-41: internally throttled per email+IP, but the response stays the
+    // same generic 200 whether throttled or not, known or unknown — a 429
+    // here would only help enumeration/abuse probing. While throttled no new
+    // token is issued, so the last emailed link stays valid. Every request
+    // counts identically (known, unknown, already verified).
+    const throttleKey = `resend-verification:${email}`;
+    if (!attempts.check(throttleKey, meta.ip).locked) {
+      attempts.recordFailure(throttleKey, meta.ip);
+      const user = email ? await userRepository.findByEmail(email) : null;
+      if (user && !user.emailVerified) {
+        try {
+          await issueVerification(user);
+        } catch (err) {
+          logger.error('Verification email resend failed:', err.message);
+        }
       }
     }
     // Generic response: never reveal whether the account exists.
@@ -475,8 +522,21 @@ function createAuthService({
   // emails. A single-use token (1 hour) is created only for accounts that
   // have a password; Google-only accounts are excluded silently. Only the
   // SHA-256 hash is stored; issuing a new token overwrites the old one.
-  async function forgotPassword(input = {}) {
+  async function forgotPassword(input = {}, meta = {}) {
     const email = normalizeEmail(input.email);
+    // S1-41: internally throttled per email+IP with the generic 200 kept
+    // exactly as before (see resendVerification). While throttled no token
+    // is created and no email sent, so the last reset link stays valid and
+    // the account's login is unaffected (separate throttle key). Every
+    // request counts identically: known, unknown and Google-only alike.
+    const throttleKey = `forgot-password:${email}`;
+    if (attempts.check(throttleKey, meta.ip).locked) {
+      return {
+        message:
+          'If an account with a password exists for this email, a password reset link has been sent.',
+      };
+    }
+    attempts.recordFailure(throttleKey, meta.ip);
     try {
       const user = email ? await userRepository.findByEmail(email) : null;
       if (user && user.passwordHash) {
@@ -508,18 +568,26 @@ function createAuthService({
   // (single-use) and increments tokenVersion so every session/token issued
   // before the reset is rejected. Unknown, expired and reused tokens get
   // the same generic refusal.
-  async function resetPassword(input = {}) {
+  async function resetPassword(input = {}, meta = {}) {
     const token = String(input.token || '');
     const newPassword = String(input.newPassword || '');
     const confirmPassword = String(input.confirmPassword || '');
+    // Password-rule rejections are not counted and do not consume the token
+    // (unchanged); only token guessing is throttled (S1-41, per IP, generic
+    // 429 while locked before any token lookup).
     const errors = validatePassword(newPassword, confirmPassword);
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
-    const invalid = () =>
-      new AppError(400, 'Reset link is invalid or has expired', 'INVALID_RESET_TOKEN');
+    const throttleKey = 'reset-password-token';
+    assertNotThrottled(throttleKey, meta.ip);
+    const invalid = () => {
+      recordThrottledFailure(throttleKey, meta.ip);
+      return new AppError(400, 'Reset link is invalid or has expired', 'INVALID_RESET_TOKEN');
+    };
     if (!token) throw invalid();
     const user = await userRepository.findByPasswordResetTokenHash(hashToken(token));
     if (!user || !user.passwordResetExpiresAt) throw invalid();
     if (new Date(user.passwordResetExpiresAt).getTime() < now().getTime()) throw invalid();
+    attempts.recordSuccess(throttleKey, meta.ip);
     await userRepository.update(user._id || user.id, {
       passwordHash: await hash(newPassword),
       passwordResetTokenHash: null,
@@ -589,7 +657,7 @@ function createAuthService({
   // is created emailVerified (the invite proved mailbox control) and must
   // enrol TOTP 2FA before any full sign-in, so accept returns only a
   // short-lived enrolment token, never a session.
-  async function acceptSupportInvite(input = {}) {
+  async function acceptSupportInvite(input = {}, meta = {}) {
     const name = String(input.name || '').trim();
     const password = String(input.password || '');
     const confirmPassword = String(input.confirmPassword || '');
@@ -597,8 +665,14 @@ function createAuthService({
     if (!name) errors.push('Name is required');
     errors.push(...validatePassword(password, confirmPassword));
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
-    const invalid = () =>
-      new AppError(400, 'Invite link is invalid or has expired', 'INVALID_INVITE_TOKEN');
+    // S1-41: invite-token guessing throttled per IP like reset tokens.
+    // Password-rule rejections above are not counted / do not consume it.
+    const throttleKey = 'support-accept-invite-token';
+    assertNotThrottled(throttleKey, meta.ip);
+    const invalid = () => {
+      recordThrottledFailure(throttleKey, meta.ip);
+      return new AppError(400, 'Invite link is invalid or has expired', 'INVALID_INVITE_TOKEN');
+    };
     const token = String(input.token || '');
     if (!token) throw invalid();
     const invite = await supportInvites.findByTokenHash(hashToken(token));
@@ -612,6 +686,7 @@ function createAuthService({
     // loses here and gets the generic refusal.
     const claimed = await supportInvites.claim(invite._id || invite.id, now());
     if (!claimed) throw invalid();
+    attempts.recordSuccess(throttleKey, meta.ip);
     const user = await userRepository.create({
       name,
       email: invite.email,

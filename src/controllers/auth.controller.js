@@ -14,7 +14,7 @@ function requestMeta(req) {
 function createAuthController(authService, adminService) {
   async function register(req, res, next) {
     try {
-      const user = await authService.register(req.body || {});
+      const user = await authService.register(req.body || {}, requestMeta(req));
       res.status(201).json({ user });
     } catch (err) {
       next(err);
@@ -80,7 +80,7 @@ function createAuthController(authService, adminService) {
 
   async function verifyEmail(req, res, next) {
     try {
-      const result = await authService.verifyEmail(req.query.token);
+      const result = await authService.verifyEmail(req.query.token, requestMeta(req));
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -89,7 +89,7 @@ function createAuthController(authService, adminService) {
 
   async function resendVerification(req, res, next) {
     try {
-      const result = await authService.resendVerification(req.body || {});
+      const result = await authService.resendVerification(req.body || {}, requestMeta(req));
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -125,7 +125,7 @@ function createAuthController(authService, adminService) {
 
   async function forgotPassword(req, res, next) {
     try {
-      const result = await authService.forgotPassword(req.body || {});
+      const result = await authService.forgotPassword(req.body || {}, requestMeta(req));
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -134,7 +134,7 @@ function createAuthController(authService, adminService) {
 
   async function resetPassword(req, res, next) {
     try {
-      const result = await authService.resetPassword(req.body || {});
+      const result = await authService.resetPassword(req.body || {}, requestMeta(req));
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -145,7 +145,7 @@ function createAuthController(authService, adminService) {
   // registration exists; this is reachable only with an invite token.
   async function acceptSupportInvite(req, res, next) {
     try {
-      const result = await authService.acceptSupportInvite(req.body || {});
+      const result = await authService.acceptSupportInvite(req.body || {}, requestMeta(req));
       res.status(201).json(result);
     } catch (err) {
       next(err);

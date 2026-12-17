@@ -10,9 +10,11 @@ const { lockedError, LOCKED_MESSAGE } = require('../services/loginAttempt.servic
 // not reveal whether the account exists either.
 //
 // Counting failures and resetting on success is the login handler's job via
-// the shared loginAttempt service (see auth.service.js); admin/support login
-// forms (S1-41) can mount this guard with their own identifier extractor and
-// record outcomes through the same service.
+// the shared loginAttempt service (see auth.service.js / admin.service.js).
+// Merchant, admin and support logins all mount this guard (S1-41); the
+// non-login credential/token endpoints enforce the same tracker inside the
+// services, where generic responses (forgot-password / resend-verification)
+// must be preserved instead of returning 429.
 
 function createLoginRateLimit(loginAttempts, { getIdentifier } = {}) {
   const identifierOf = getIdentifier || ((req) => req.body && req.body.email);

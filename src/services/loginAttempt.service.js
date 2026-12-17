@@ -1,7 +1,13 @@
 const { getLoginRateLimitConfig } = require('../config/rateLimit');
 const AppError = require('../utils/AppError');
 
-// Failed-login tracking with progressive lockout (S1-40, RA-08).
+// Failed-attempt tracking with progressive lockout (S1-40/S1-41, RA-08).
+//
+// Login failures key on the bare email; every other protected endpoint
+// (S1-41) keys on a purpose-namespaced identifier (e.g. `forgot-password:<email>`
+// or `reset-password-token` per IP), so throttling one endpoint can never lock
+// a different one — in particular, forgot-password spam cannot lock the
+// victim out of login.
 //
 // State is kept per account identifier + IP address, so failures against one
 // account (or from one IP) never lock out another. Consecutive failures are
@@ -19,11 +25,21 @@ const AppError = require('../utils/AppError');
 // advance time without waiting.
 
 const LOCKED_MESSAGE = 'Too many failed login attempts. Please try again later.';
+const RATE_LIMITED_MESSAGE = 'Too many attempts. Please try again later.';
 
 // Generic lockout error: same message whether the password was right or
 // wrong and whether the account exists or not.
 function lockedError(retryAfterSeconds) {
   return new AppError(429, LOCKED_MESSAGE, 'ACCOUNT_LOCKED', { retryAfterSeconds });
+}
+
+// Same progressive lockout, worded for non-login credential/token endpoints
+// (S1-41): registration, email-verification / password-reset / invite token
+// attempts and TOTP enrolment codes. Generic for the same reason: it is
+// returned before the presented credential is checked while locked, and on
+// the threshold failure, so it never reveals whether that attempt was valid.
+function rateLimitedError(retryAfterSeconds) {
+  return new AppError(429, RATE_LIMITED_MESSAGE, 'RATE_LIMITED', { retryAfterSeconds });
 }
 
 function normalizeIdentifier(identifier) {
@@ -115,4 +131,11 @@ function createLoginAttemptService({
   return { check, recordFailure, recordSuccess, reset, keyFor };
 }
 
-module.exports = { createLoginAttemptService, normalizeIdentifier, lockedError, LOCKED_MESSAGE };
+module.exports = {
+  createLoginAttemptService,
+  normalizeIdentifier,
+  lockedError,
+  rateLimitedError,
+  LOCKED_MESSAGE,
+  RATE_LIMITED_MESSAGE,
+};
