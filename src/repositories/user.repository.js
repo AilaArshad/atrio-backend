@@ -6,12 +6,14 @@ function createMongooseUserRepository(model = User) {
     async findByEmail(email) {
       return model
         .findOne({ email })
-        .select('+passwordHash +emailVerificationTokenHash +passwordResetTokenHash')
+        .select(
+          '+passwordHash +emailVerificationTokenHash +passwordResetTokenHash +totpSecretEncrypted',
+        )
         .lean();
     },
     async findById(id) {
       try {
-        return await model.findById(id).lean();
+        return await model.findById(id).select('+totpSecretEncrypted').lean();
       } catch (err) {
         if (err.name === 'CastError') return null;
         throw err;
@@ -44,6 +46,7 @@ function createMongooseUserRepository(model = User) {
         delete doc.passwordHash;
         delete doc.emailVerificationTokenHash;
         delete doc.passwordResetTokenHash;
+        delete doc.totpSecretEncrypted;
       }
       return doc;
     },
@@ -53,6 +56,7 @@ function createMongooseUserRepository(model = User) {
       delete obj.passwordHash;
       delete obj.emailVerificationTokenHash;
       delete obj.passwordResetTokenHash;
+      delete obj.totpSecretEncrypted;
       return obj;
     },
   };

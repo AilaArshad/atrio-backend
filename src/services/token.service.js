@@ -41,6 +41,32 @@ function verifyAccessToken(token) {
   return payload;
 }
 
+// Short-lived, single-purpose token handed to a platform-support account
+// that has accepted its invite (or signed in) but not yet enrolled TOTP
+// 2FA (S1-44..S1-47). It is NOT an access token: verifyAccessToken rejects
+// it, and it only authorizes the 2FA enrolment endpoints, so there is no
+// full sign-in before enrolment.
+function issueEnrolmentToken(user) {
+  return jwt.sign(
+    {
+      sub: String(user._id || user.id),
+      role: user.role || 'merchant',
+      type: 'totp_enrolment',
+      tokenVersion: user.tokenVersion || 0,
+    },
+    accessSecret(),
+    { expiresIn: process.env.TOTP_ENROLMENT_TOKEN_TTL || '30m' },
+  );
+}
+
+function verifyEnrolmentToken(token) {
+  const payload = jwt.verify(token, accessSecret());
+  if (payload.type !== 'totp_enrolment') {
+    throw new Error('Not an enrolment token');
+  }
+  return payload;
+}
+
 function generateRefreshToken() {
   return crypto.randomBytes(48).toString('base64url');
 }
@@ -82,6 +108,8 @@ module.exports = {
   issueTokens,
   issueAccessToken,
   verifyAccessToken,
+  issueEnrolmentToken,
+  verifyEnrolmentToken,
   generateRefreshToken,
   hashRefreshToken,
   refreshTokenTtlMs,

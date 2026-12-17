@@ -40,6 +40,13 @@ const userSchema = new mongoose.Schema(
     // single-use token is stored, with its expiry.
     passwordResetTokenHash: { type: String, default: null, select: false },
     passwordResetExpiresAt: { type: Date, default: null },
+    // TOTP 2FA (D-09): mandatory for Super Admin / platform support,
+    // optional for merchants. Only the AES-256-GCM-encrypted secret is
+    // stored (see services/totp.service.js); totpEnabled flips true only
+    // after the user proves possession with a valid code.
+    totpSecretEncrypted: { type: String, default: null, select: false },
+    totpEnabled: { type: Boolean, default: false },
+    totpEnrolledAt: { type: Date, default: null },
     // Incremented on password reset so tokens issued before the reset are
     // rejected (all sessions signed out).
     tokenVersion: { type: Number, default: 0 },

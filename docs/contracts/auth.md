@@ -204,3 +204,84 @@ password reset are refused.
 - `401 UNAUTHORIZED` — no bearer token
 - `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
   reset
+
+## Platform support invites + mandatory TOTP 2FA (S1-44..S1-47)
+
+Roles are `merchant`, `super_admin` and `platform_support`. There is **no
+public support registration endpoint** — a support account exists only when
+a Super Admin invites it and the invitee accepts. TOTP 2FA is mandatory
+for `platform_support`: no full sign-in (no session/refresh token) until
+enrolment is verified, and a valid code is required at every later login.
+TOTP secrets are stored only AES-256-GCM-encrypted under env
+`TOTP_ENCRYPTION_KEY` (32 bytes, base64 or hex).
+
+### POST /api/admin/support/invites
+
+Auth: `Authorization: Bearer <accessToken>` with role `super_admin` only
+(`requireRole` middleware). Merchant and `platform_support` callers get
+`403 FORBIDDEN`; no token gets `401 UNAUTHORIZED`.
+
+Request: `{ email }`
+
+Creates a single-use invite valid 48 hours (`SUPPORT_INVITE_TTL_HOURS`);
+only the SHA-256 hash of the token is stored. A new invite for the same
+email supersedes any pending one. The invite email is sent via the shared
+mail service (Brevo, currently paused); a failed/skipped send is logged
+and never fails the request.
+
+- `201 { email, role: "platform_support", expiresAt, message }` — the raw
+  token is never returned, only emailed.
+- `400 VALIDATION_ERROR` — invalid email.
+- `409 EMAIL_EXISTS` — an account with this email already exists.
+
+### POST /api/auth/support/accept-invite
+
+Request: `{ token, name, password, confirmPassword }`
+
+The invitee sets their own password under the registration rules (≥ 10
+chars, confirm must match, common passwords rejected; a rejected password
+does not consume the token). On success the account is created with role
+`platform_support` and `emailVerified: true` (the invite proved mailbox
+control), terms acceptance recorded with timestamp + version, and the
+token is consumed (single-use).
+
+- `201 { user, totpEnrolmentRequired: true, enrolmentToken, message }` —
+  no session/refresh token: enrolment must come first. `enrolmentToken`
+  is a short-lived (30m) single-purpose token that only authorizes the
+  2FA enrolment endpoints below; it is not an access token.
+- `400 VALIDATION_ERROR` — missing name or weak/mismatched/common password.
+- `400 INVALID_INVITE_TOKEN` — unknown, expired, superseded, or already
+  used token (same generic message for all).
+- `409 EMAIL_EXISTS` — the email was registered after the invite was sent.
+
+### POST /api/auth/support/2fa/enrol
+
+Auth: `Authorization: Bearer <enrolmentToken>` (or a `platform_support`
+access token). Issues a fresh TOTP secret, stored encrypted and not yet
+enabled; calling again before verification replaces the pending secret.
+
+- `200 { secret, otpauthUrl, message }` — `otpauthUrl` is the standard
+  `otpauth://totp/Atrio:<email>?...` URI for authenticator apps.
+- `403 FORBIDDEN` — not a platform-support account.
+- `409 TOTP_ALREADY_ENABLED`.
+
+### POST /api/auth/support/2fa/verify
+
+Auth: as enrol. Request: `{ code }` (6-digit TOTP; ±1 step drift allowed).
+
+- `200 { totpEnabled: true, message }` — enrolment complete; sign in with
+  password + code.
+- `400 TOTP_NOT_STARTED` — enrol was not called first.
+- `401 INVALID_TOTP` — wrong code; 2FA stays disabled.
+- `409 TOTP_ALREADY_ENABLED`.
+
+### Login behaviour for platform_support
+
+`POST /api/auth/login` with correct password but 2FA not yet enrolled
+returns `200 { user, totpEnrolmentRequired: true, enrolmentToken, message }`
+with **no** session/refresh token. Once enrolled, login additionally
+requires `totpCode` in the request body: missing code is
+`401 TOTP_REQUIRED`, a wrong code is `401 INVALID_TOTP` and counts toward
+the login lockout; password + valid code returns the normal
+`{ user, accessToken, refreshToken, tokenType }`. `user.totpEnabled` is
+included in the public user shape.

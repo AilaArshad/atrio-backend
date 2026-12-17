@@ -7,10 +7,15 @@ const { createInMemorySessionRepository } = require('../repositories/session.rep
 const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
 const { createLoginAttemptService, lockedError } = require('./loginAttempt.service');
+const { createTotpService } = require('./totp.service');
+const {
+  createInMemorySupportInviteRepository,
+} = require('../repositories/supportInvite.repository');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000; // 1 hour (RA-06)
+const SUPPORT_INVITE_TTL_MS = Number(process.env.SUPPORT_INVITE_TTL_HOURS || 48) * 60 * 60 * 1000; // 48 hours
 
 function normalizeEmail(email) {
   return String(email || '')
@@ -57,6 +62,8 @@ function createAuthService({
   mailService,
   googleService,
   loginAttempts,
+  supportInviteRepository,
+  totpService,
   logger = console,
   now = () => new Date(),
 }) {
@@ -74,6 +81,11 @@ function createAuthService({
   // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
   // supply a fake clock / config and reset state between cases.
   const attempts = loginAttempts || createLoginAttemptService();
+  // Support invites (S1-44..S1-47). Routes inject the Mongoose repository;
+  // the in-memory fallback keeps the service usable standalone, mirroring
+  // the session repository pattern above.
+  const supportInvites = supportInviteRepository || createInMemorySupportInviteRepository();
+  const totp = totpService || createTotpService({ now });
 
   // Creates a server-side session and the refresh token bound to it. Only
   // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
@@ -211,6 +223,30 @@ function createAuthService({
       // itself answered 429 with retry-after; earlier failures stay 401.
       if (after.locked) throw lockedError(after.retryAfterSeconds);
       throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
+    }
+    // TOTP 2FA is mandatory for platform support (D-09, S1-44..S1-47):
+    // there is no full sign-in (no session/refresh token) until enrolment
+    // is complete, and afterwards a valid code is required every sign-in.
+    if (user.role === 'platform_support') {
+      if (!user.totpEnabled) {
+        attempts.recordSuccess(email, meta.ip);
+        return {
+          user: publicUser(user),
+          totpEnrolmentRequired: true,
+          enrolmentToken: tokenSvc.issueEnrolmentToken(user),
+          message: 'Enrol two-factor authentication to finish signing in.',
+        };
+      }
+      const code = String(input.totpCode || '');
+      if (!code) {
+        throw new AppError(401, 'Two-factor code is required', 'TOTP_REQUIRED');
+      }
+      const secret = totp.decryptSecret(user.totpSecretEncrypted);
+      if (!totp.verifyCode(secret, code)) {
+        const after = attempts.recordFailure(email, meta.ip);
+        if (after.locked) throw lockedError(after.retryAfterSeconds);
+        throw new AppError(401, 'Invalid two-factor code', 'INVALID_TOTP');
+      }
     }
     // Session creation is part of success: only reset the counter/level
     // once the session-bound sign-in has actually completed.
@@ -453,6 +489,157 @@ function createAuthService({
     return { message: 'Password has been reset. Please sign in with your new password.' };
   }
 
+  // S1-44..S1-47: a Super Admin invites a platform-support account by
+  // email. This is the ONLY way a support account comes to exist — there
+  // is deliberately no public support registration endpoint. The invite is
+  // a single-use token valid 48 hours; only its SHA-256 hash is stored and
+  // a fresh invite supersedes any pending one for the same email. Mail
+  // failure (Brevo paused) is logged, never fatal.
+  async function createSupportInvite(input = {}, actor = {}) {
+    if (!actor || actor.role !== 'super_admin') {
+      throw new AppError(403, 'You do not have permission to do this', 'FORBIDDEN');
+    }
+    const email = normalizeEmail(input.email);
+    if (!EMAIL_RE.test(email)) {
+      throw new AppError(400, 'A valid email is required', 'VALIDATION_ERROR');
+    }
+    const existing = await userRepository.findByEmail(email);
+    if (existing) {
+      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(now().getTime() + SUPPORT_INVITE_TTL_MS);
+    await supportInvites.revokePendingForEmail(email, now());
+    await supportInvites.create({
+      email,
+      role: 'platform_support',
+      tokenHash: hashToken(token),
+      expiresAt,
+      invitedBy: actor._id || actor.id || null,
+    });
+    try {
+      if (mail.sendSupportInviteEmail) {
+        await mail.sendSupportInviteEmail({ to: email, token });
+      }
+    } catch (err) {
+      logger.error('Support invite email failed:', err.message);
+    }
+    return {
+      email,
+      role: 'platform_support',
+      expiresAt,
+      message: 'Support invite sent. The link is valid for 48 hours and can be used once.',
+    };
+  }
+
+  // S1-44..S1-47: the invitee sets their own password (same rules as
+  // registration). Unknown, expired and reused tokens get one generic
+  // refusal; a rejected password does not consume the token. The account
+  // is created emailVerified (the invite proved mailbox control) and must
+  // enrol TOTP 2FA before any full sign-in, so accept returns only a
+  // short-lived enrolment token, never a session.
+  async function acceptSupportInvite(input = {}) {
+    const name = String(input.name || '').trim();
+    const password = String(input.password || '');
+    const confirmPassword = String(input.confirmPassword || '');
+    const errors = [];
+    if (!name) errors.push('Name is required');
+    errors.push(...validatePassword(password, confirmPassword));
+    if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    const invalid = () =>
+      new AppError(400, 'Invite link is invalid or has expired', 'INVALID_INVITE_TOKEN');
+    const token = String(input.token || '');
+    if (!token) throw invalid();
+    const invite = await supportInvites.findByTokenHash(hashToken(token));
+    if (!invite || invite.usedAt || invite.revokedAt) throw invalid();
+    if (new Date(invite.expiresAt).getTime() <= now().getTime()) throw invalid();
+    const existing = await userRepository.findByEmail(invite.email);
+    if (existing) {
+      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+    }
+    // Atomic single-use claim: a concurrent accept with the same token
+    // loses here and gets the generic refusal.
+    const claimed = await supportInvites.claim(invite._id || invite.id, now());
+    if (!claimed) throw invalid();
+    const user = await userRepository.create({
+      name,
+      email: invite.email,
+      passwordHash: await hash(password),
+      role: 'platform_support',
+      emailVerified: true,
+      authProvider: 'local',
+      totpEnabled: false,
+      tokenVersion: 0,
+      termsAcceptedAt: now(),
+      termsVersion: CURRENT_TERMS_VERSION,
+    });
+    return {
+      user: publicUser(user),
+      totpEnrolmentRequired: true,
+      enrolmentToken: tokenSvc.issueEnrolmentToken(user),
+      message: 'Account created. Enrol two-factor authentication to finish signing in.',
+    };
+  }
+
+  // TOTP enrolment step 1: issue a fresh secret (stored encrypted, not yet
+  // enabled) and return the otpauth URI for the authenticator app. Calling
+  // again before verification replaces the pending secret.
+  async function enrolTotp(userId) {
+    const user = await userRepository.findById(userId);
+    if (!user || user.role !== 'platform_support') {
+      throw new AppError(403, 'You do not have permission to do this', 'FORBIDDEN');
+    }
+    if (user.totpEnabled) {
+      throw new AppError(
+        409,
+        'Two-factor authentication is already enabled',
+        'TOTP_ALREADY_ENABLED',
+      );
+    }
+    const secret = totp.generateSecret();
+    await userRepository.update(user._id || user.id, {
+      totpSecretEncrypted: totp.encryptSecret(secret),
+      totpEnabled: false,
+      totpEnrolledAt: null,
+    });
+    return {
+      secret,
+      otpauthUrl: totp.buildOtpauthUrl({ secret, accountName: user.email }),
+      message: 'Scan the QR code with your authenticator app, then verify a code to enable 2FA.',
+    };
+  }
+
+  // TOTP enrolment step 2: a valid code proves possession and enables 2FA.
+  // Only then can the account sign in fully (login then requires a code).
+  async function verifyTotpEnrolment(userId, input = {}) {
+    const user = await userRepository.findById(userId);
+    if (!user || user.role !== 'platform_support') {
+      throw new AppError(403, 'You do not have permission to do this', 'FORBIDDEN');
+    }
+    if (user.totpEnabled) {
+      throw new AppError(
+        409,
+        'Two-factor authentication is already enabled',
+        'TOTP_ALREADY_ENABLED',
+      );
+    }
+    if (!user.totpSecretEncrypted) {
+      throw new AppError(400, 'Start 2FA enrolment first', 'TOTP_NOT_STARTED');
+    }
+    const secret = totp.decryptSecret(user.totpSecretEncrypted);
+    if (!totp.verifyCode(secret, input.code)) {
+      throw new AppError(401, 'Invalid two-factor code', 'INVALID_TOTP');
+    }
+    await userRepository.update(user._id || user.id, {
+      totpEnabled: true,
+      totpEnrolledAt: now(),
+    });
+    return {
+      totpEnabled: true,
+      message: 'Two-factor authentication enabled. Please sign in with your password and code.',
+    };
+  }
+
   return {
     register,
     login,
@@ -464,7 +651,12 @@ function createAuthService({
     googleCallback,
     forgotPassword,
     resetPassword,
+    createSupportInvite,
+    acceptSupportInvite,
+    enrolTotp,
+    verifyTotpEnrolment,
     userRepository,
+    supportInviteRepository: supportInvites,
     sessionRepository: sessions,
     loginAttempts: attempts,
   };
@@ -477,6 +669,7 @@ function publicUser(user) {
     email: user.email,
     role: user.role || 'merchant',
     emailVerified: Boolean(user.emailVerified),
+    totpEnabled: Boolean(user.totpEnabled),
     authProvider: user.authProvider || 'local',
     termsAcceptedAt: user.termsAcceptedAt,
     termsVersion: user.termsVersion,
@@ -491,4 +684,5 @@ module.exports = {
   CURRENT_TERMS_VERSION,
   hashToken,
   PASSWORD_RESET_TTL_MS,
+  SUPPORT_INVITE_TTL_MS,
 };

@@ -3,9 +3,16 @@ const cors = require('cors');
 const helmet = require('helmet');
 const healthRoutes = require('./routes/health.routes');
 const { createAuthRoutes } = require('./routes/auth.routes');
+const { createAdminRoutes } = require('./routes/admin.routes');
 const errorHandler = require('./middleware/errorHandler');
 
-function createApp({ authService, userRepository, sessionRepository, loginAttempts } = {}) {
+function createApp({
+  authService,
+  userRepository,
+  sessionRepository,
+  loginAttempts,
+  supportInviteRepository,
+} = {}) {
   const app = express();
   app.use(helmet());
   const allowedOrigins = [
@@ -28,8 +35,12 @@ function createApp({ authService, userRepository, sessionRepository, loginAttemp
   app.use('/health', healthRoutes);
   app.use(
     '/api/auth',
-    createAuthRoutes(authService, userRepository, sessionRepository, { loginAttempts }),
+    createAuthRoutes(authService, userRepository, sessionRepository, {
+      loginAttempts,
+      supportInviteRepository,
+    }),
   );
+  app.use('/api/admin', createAdminRoutes(authService, userRepository));
   app.use(errorHandler);
   return app;
 }

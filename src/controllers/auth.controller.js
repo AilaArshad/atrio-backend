@@ -116,6 +116,40 @@ function createAuthController(authService) {
     }
   }
 
+  // Platform-support invite accept (S1-44..S1-47). No public support
+  // registration exists; this is reachable only with an invite token.
+  async function acceptSupportInvite(req, res, next) {
+    try {
+      const result = await authService.acceptSupportInvite(req.body || {});
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // TOTP enrolment (mandatory for platform support before full sign-in).
+  // Behind the enrolment-token guard in auth.routes.js.
+  async function enrolTotp(req, res, next) {
+    try {
+      const result = await authService.enrolTotp(req.user._id || req.user.id);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function verifyTotpEnrolment(req, res, next) {
+    try {
+      const result = await authService.verifyTotpEnrolment(
+        req.user._id || req.user.id,
+        req.body || {},
+      );
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   // Behind requireAuth; also proves pre-reset tokens are rejected.
   async function me(req, res) {
     res.status(200).json({ user: publicUser(req.user) });
@@ -132,6 +166,9 @@ function createAuthController(authService) {
     googleCallback,
     forgotPassword,
     resetPassword,
+    acceptSupportInvite,
+    enrolTotp,
+    verifyTotpEnrolment,
     me,
   };
 }

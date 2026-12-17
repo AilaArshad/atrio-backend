@@ -95,7 +95,43 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
     }
   }
 
-  return { sendVerificationEmail, sendPasswordResetEmail };
+  // Platform-support invite (S1-44..S1-47). Like password reset, failure is
+  // logged and swallowed: Brevo sending may be paused, and the invite
+  // record (single-use, 48h) stands either way so it can be re-issued.
+  async function sendSupportInviteEmail({ to, name, token }) {
+    const adminBase = (env.ADMIN_URL || frontendBase()).replace(/\/$/, '');
+    const link = `${adminBase}/support/accept-invite?token=${encodeURIComponent(token)}`;
+    try {
+      const { skipped, res } = await send({
+        to,
+        name,
+        skipLabel: 'Support invite',
+        subject: 'You have been invited to Atrio platform support',
+        textContent:
+          'A Super Admin has invited you to join Atrio as platform support. ' +
+          `Set your password by opening this link (valid for 48 hours, single use): ${link}\n` +
+          'After setting your password you must enrol two-factor authentication ' +
+          'before you can sign in. If you were not expecting this invite, ignore this email.',
+        htmlContent:
+          '<p>A Super Admin has invited you to join Atrio as platform support.</p>' +
+          `<p><a href="${link}">Accept the invite and set your password</a> ` +
+          '(valid for 48 hours, single use).</p>' +
+          '<p>After setting your password you must enrol two-factor authentication ' +
+          'before you can sign in. If you were not expecting this invite, ignore this email.</p>',
+      });
+      if (skipped) return { skipped: true };
+      if (!res.ok) {
+        logger.error(`Support invite email failed: Brevo responded ${res.status}`);
+        return { failed: true };
+      }
+      return { sent: true };
+    } catch (err) {
+      logger.error('Support invite email failed:', err.message);
+      return { failed: true };
+    }
+  }
+
+  return { sendVerificationEmail, sendPasswordResetEmail, sendSupportInviteEmail };
 }
 
 module.exports = { createMailService };

@@ -1,0 +1,357 @@
+const request = require('supertest');
+const bcrypt = require('bcryptjs');
+const { Buffer } = require('buffer');
+const { createApp } = require('../src/app');
+const { createAuthService, hashToken } = require('../src/services/auth.service');
+const {
+  createInMemorySupportInviteRepository,
+} = require('../src/repositories/supportInvite.repository');
+const { createTotpService, generateTotp } = require('../src/services/totp.service');
+const { issueAccessToken } = require('../src/services/token.service');
+
+process.env.JWT_ACCESS_SECRET = 'test-access-secret';
+process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
+// Deterministic 32-byte test key (never a real secret).
+process.env.TOTP_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
+
+function fakeRepository() {
+  const users = new Map();
+  return {
+    users,
+    async findByEmail(email) {
+      return users.get(email) || null;
+    },
+    async findById(id) {
+      return [...users.values()].find((u) => String(u._id) === String(id)) || null;
+    },
+    async update(id, data) {
+      const user = [...users.values()].find((u) => String(u._id) === String(id));
+      if (user) Object.assign(user, data);
+      return user || null;
+    },
+    async create(data) {
+      const user = { _id: `user-${users.size + 1}`, ...data };
+      users.set(data.email, user);
+      const rest = { ...user };
+      delete rest.passwordHash;
+      delete rest.totpSecretEncrypted;
+      return rest;
+    },
+  };
+}
+
+function seedUser(repo, { id, email, role, password = 'correct-horse-42', ...rest }) {
+  const user = {
+    _id: id,
+    name: email.split('@')[0],
+    email,
+    passwordHash: bcrypt.hashSync(password, 4),
+    role,
+    emailVerified: true,
+    authProvider: 'local',
+    totpEnabled: false,
+    tokenVersion: 0,
+    termsAcceptedAt: new Date(),
+    termsVersion: '1.0',
+    ...rest,
+  };
+  repo.users.set(email, user);
+  return user;
+}
+
+function testApp() {
+  const repo = fakeRepository();
+  const invites = createInMemorySupportInviteRepository();
+  const sent = [];
+  const mail = {
+    async sendSupportInviteEmail(msg) {
+      sent.push(msg);
+      return { sent: true };
+    },
+    async sendVerificationEmail() {
+      return { sent: true };
+    },
+    async sendPasswordResetEmail() {
+      return { sent: true };
+    },
+  };
+  const logger = { error: () => {}, warn: () => {} };
+  const authService = createAuthService({
+    userRepository: repo,
+    mailService: mail,
+    logger,
+    supportInviteRepository: invites,
+  });
+  const admin = seedUser(repo, { id: 'admin-1', email: 'admin@example.com', role: 'super_admin' });
+  const merchant = seedUser(repo, {
+    id: 'merchant-1',
+    email: 'merchant@example.com',
+    role: 'merchant',
+  });
+  const support = seedUser(repo, {
+    id: 'support-1',
+    email: 'support@example.com',
+    role: 'platform_support',
+  });
+  return {
+    app: createApp({ authService, userRepository: repo }),
+    repo,
+    invites,
+    sent,
+    tokens: {
+      admin: issueAccessToken(admin),
+      merchant: issueAccessToken(merchant),
+      support: issueAccessToken(support),
+    },
+  };
+}
+
+const inviteEmail = 'new-support@example.com';
+const strongPassword = 'support-strong-99';
+
+async function invite(app, tokens, email = inviteEmail) {
+  return request(app)
+    .post('/api/admin/support/invites')
+    .set('Authorization', `Bearer ${tokens.admin}`)
+    .send({ email });
+}
+
+describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, () => {
+  it('refuses invite creation for merchant, support and anonymous callers', async () => {
+    const { app, tokens, sent } = testApp();
+    for (const token of [tokens.merchant, tokens.support]) {
+      const res = await request(app)
+        .post('/api/admin/support/invites')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ email: inviteEmail });
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    }
+    const anon = await request(app).post('/api/admin/support/invites').send({ email: inviteEmail });
+    expect(anon.status).toBe(401);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('super_admin invite stores only the token hash, expires in 48h and emails the link', async () => {
+    const { app, tokens, sent, invites } = testApp();
+    const before = Date.now();
+    const res = await invite(app, tokens);
+    expect(res.status).toBe(201);
+    expect(res.body.email).toBe(inviteEmail);
+    expect(res.body.role).toBe('platform_support');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].to).toBe(inviteEmail);
+    const stored = [...invites.invites.values()][0];
+    expect(stored.tokenHash).toBe(hashToken(sent[0].token));
+    expect(stored.tokenHash).not.toBe(sent[0].token);
+    const ttl = new Date(stored.expiresAt).getTime() - before;
+    expect(ttl).toBeGreaterThan(47 * 60 * 60 * 1000);
+    expect(ttl).toBeLessThanOrEqual(48 * 60 * 60 * 1000 + 5000);
+  });
+
+  it('refuses to invite an email that already has an account', async () => {
+    const { app, tokens } = testApp();
+    const res = await invite(app, tokens, 'merchant@example.com');
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('EMAIL_EXISTS');
+  });
+
+  it('accept creates a verified platform_support account and requires TOTP enrolment', async () => {
+    const { app, tokens, sent, repo } = testApp();
+    await invite(app, tokens);
+    const res = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.user.role).toBe('platform_support');
+    expect(res.body.user.emailVerified).toBe(true);
+    expect(res.body.user.totpEnabled).toBe(false);
+    expect(res.body.totpEnrolmentRequired).toBe(true);
+    expect(res.body.enrolmentToken).toBeTruthy();
+    // No full sign-in before enrolment: no session tokens.
+    expect(res.body.accessToken).toBeUndefined();
+    expect(res.body.refreshToken).toBeUndefined();
+    expect(repo.users.get(inviteEmail).passwordHash).toBeTruthy();
+    expect(repo.users.get(inviteEmail).passwordHash).not.toBe(strongPassword);
+  });
+
+  it('reused, expired and unknown invite tokens get the same generic refusal', async () => {
+    const { app, tokens, sent, invites } = testApp();
+    await invite(app, tokens);
+    const body = {
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    };
+    const ok = await request(app)
+      .post('/api/auth/support/accept-invite')
+      .send({ token: sent[0].token, ...body });
+    expect(ok.status).toBe(201);
+    const reused = await request(app)
+      .post('/api/auth/support/accept-invite')
+      .send({ token: sent[0].token, ...body });
+    expect(reused.status).toBe(400);
+    expect(reused.body.error.code).toBe('INVALID_INVITE_TOKEN');
+
+    // Fresh invite, then force it expired.
+    await invite(app, tokens, 'late@example.com');
+    const late = [...invites.invites.values()].find((i) => i.email === 'late@example.com');
+    late.expiresAt = new Date(Date.now() - 1000);
+    const expired = await request(app)
+      .post('/api/auth/support/accept-invite')
+      .send({ token: sent[1].token, ...body });
+    expect(expired.status).toBe(400);
+    expect(expired.body.error.code).toBe('INVALID_INVITE_TOKEN');
+    expect(expired.body.error.message).toBe(reused.body.error.message);
+
+    const unknown = await request(app)
+      .post('/api/auth/support/accept-invite')
+      .send({ token: 'not-a-real-token', ...body });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body.error.message).toBe(reused.body.error.message);
+  });
+
+  it('weak password is refused without consuming the token', async () => {
+    const { app, tokens, sent } = testApp();
+    await invite(app, tokens);
+    const weak = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: 'short',
+      confirmPassword: 'short',
+    });
+    expect(weak.status).toBe(400);
+    expect(weak.body.error.code).toBe('VALIDATION_ERROR');
+    const common = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: 'password123',
+      confirmPassword: 'password123',
+    });
+    expect(common.status).toBe(400);
+    const ok = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+    expect(ok.status).toBe(201);
+  });
+
+  it('accept is refused when the email was registered after the invite', async () => {
+    const { app, tokens, sent, repo } = testApp();
+    await invite(app, tokens);
+    seedUser(repo, { id: 'late-merchant', email: inviteEmail, role: 'merchant' });
+    const res = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('EMAIL_EXISTS');
+    expect(repo.users.get(inviteEmail).role).toBe('merchant');
+  });
+
+  it('no public support registration endpoint exists', async () => {
+    const { app } = testApp();
+    const res = await request(app).post('/api/auth/support/register').send({
+      name: 'Sneaky',
+      email: 'sneaky@example.com',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+    expect(res.status).toBe(404);
+  });
+
+  it('login before enrolment returns an enrolment token, enrol+verify enables code login', async () => {
+    const { app, tokens, sent, repo } = testApp();
+    await invite(app, tokens);
+    await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+
+    // Correct password alone is not a full sign-in yet.
+    const preEnrol = await request(app)
+      .post('/api/auth/login')
+      .send({ email: inviteEmail, password: strongPassword });
+    expect(preEnrol.status).toBe(200);
+    expect(preEnrol.body.totpEnrolmentRequired).toBe(true);
+    expect(preEnrol.body.refreshToken).toBeUndefined();
+    const enrolmentToken = preEnrol.body.enrolmentToken;
+
+    // The enrolment token is not an access token.
+    const me = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${enrolmentToken}`);
+    expect(me.status).toBe(401);
+
+    const enrol = await request(app)
+      .post('/api/auth/support/2fa/enrol')
+      .set('Authorization', `Bearer ${enrolmentToken}`)
+      .send({});
+    expect(enrol.status).toBe(200);
+    expect(enrol.body.otpauthUrl).toContain('otpauth://totp/');
+    expect(enrol.body.secret).toBeTruthy();
+    // Secret is stored encrypted, never in plain text.
+    const stored = repo.users.get(inviteEmail);
+    expect(stored.totpSecretEncrypted).toBeTruthy();
+    expect(stored.totpSecretEncrypted).not.toContain(enrol.body.secret);
+    expect(stored.totpEnabled).toBe(false);
+
+    const wrong = await request(app)
+      .post('/api/auth/support/2fa/verify')
+      .set('Authorization', `Bearer ${enrolmentToken}`)
+      .send({ code: '000000' });
+    // 000000 could theoretically be the live code; only assert refusal shape
+    // when it is not.
+    if (generateTotp(enrol.body.secret) !== '000000') {
+      expect(wrong.status).toBe(401);
+      expect(repo.users.get(inviteEmail).totpEnabled).toBe(false);
+    }
+
+    const verify = await request(app)
+      .post('/api/auth/support/2fa/verify')
+      .set('Authorization', `Bearer ${enrolmentToken}`)
+      .send({ code: generateTotp(enrol.body.secret) });
+    expect(verify.status).toBe(200);
+    expect(verify.body.totpEnabled).toBe(true);
+    expect(repo.users.get(inviteEmail).totpEnabled).toBe(true);
+
+    // Now a code is mandatory at login.
+    const noCode = await request(app)
+      .post('/api/auth/login')
+      .send({ email: inviteEmail, password: strongPassword });
+    expect(noCode.status).toBe(401);
+    expect(noCode.body.error.code).toBe('TOTP_REQUIRED');
+
+    const full = await request(app)
+      .post('/api/auth/login')
+      .send({
+        email: inviteEmail,
+        password: strongPassword,
+        totpCode: generateTotp(enrol.body.secret),
+      });
+    expect(full.status).toBe(200);
+    expect(full.body.accessToken).toBeTruthy();
+    expect(full.body.refreshToken).toBeTruthy();
+    expect(full.body.user.role).toBe('platform_support');
+  });
+
+  it('TOTP service round-trips encryption and verifies RFC 6238 codes', () => {
+    const totp = createTotpService({});
+    const secret = totp.generateSecret();
+    const encrypted = totp.encryptSecret(secret);
+    expect(encrypted).not.toContain(secret);
+    expect(totp.decryptSecret(encrypted)).toBe(secret);
+    expect(totp.verifyCode(secret, generateTotp(secret))).toBe(true);
+    expect(totp.verifyCode(secret, '12345')).toBe(false);
+    expect(totp.buildOtpauthUrl({ secret, accountName: 'a@b.com' })).toContain(`secret=${secret}`);
+  });
+});
