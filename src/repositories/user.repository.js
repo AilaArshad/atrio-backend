@@ -6,6 +6,14 @@ function createMongooseUserRepository(model = User) {
     async findByEmail(email) {
       return model.findOne({ email }).select('+passwordHash').lean();
     },
+    async findByGoogleId(googleId) {
+      return model.findOne({ googleId }).lean();
+    },
+    async update(id, data) {
+      const doc = await model.findByIdAndUpdate(id, data, { new: true }).lean();
+      if (doc) delete doc.passwordHash;
+      return doc;
+    },
     async create(data) {
       const doc = await model.create(data);
       const obj = doc.toObject();

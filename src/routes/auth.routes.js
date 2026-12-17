@@ -10,6 +10,8 @@ function createAuthRoutes(authService) {
   const router = express.Router();
   router.post('/register', controller.register);
   router.post('/login', controller.login);
+  router.get('/google', controller.google);
+  router.get('/google/callback', controller.googleCallback);
   return router;
 }
 

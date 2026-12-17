@@ -11,13 +11,29 @@ const userSchema = new mongoose.Schema(
       trim: true,
       index: true,
     },
-    passwordHash: { type: String, required: true, select: false },
+    // Required for local (password) accounts; Google-only accounts have none.
+    passwordHash: {
+      type: String,
+      default: null,
+      select: false,
+      required: function requiredForLocal() {
+        return this.authProvider !== 'google';
+      },
+    },
     role: {
       type: String,
       enum: ['merchant', 'super_admin', 'platform_support'],
       default: 'merchant',
     },
     emailVerified: { type: Boolean, default: false },
+    // Google subject id; sparse so local-only accounts (no googleId) do not
+    // collide on the unique index. No default: absent, not null.
+    googleId: { type: String, unique: true, sparse: true },
+    authProvider: {
+      type: String,
+      enum: ['local', 'google', 'local+google'],
+      default: 'local',
+    },
     termsAcceptedAt: { type: Date, required: true },
     termsVersion: { type: String, required: true },
   },

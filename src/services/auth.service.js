@@ -2,6 +2,7 @@ const bcrypt = require('bcryptjs');
 const AppError = require('../utils/AppError');
 const { isCommonPassword } = require('../utils/commonPasswords');
 const { issueTokens } = require('./token.service');
+const { createGoogleService } = require('./google.service');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
@@ -29,10 +30,17 @@ function validateRegistration(input) {
   return { errors, name, email, password };
 }
 
-function createAuthService({ userRepository, hashPassword, comparePassword, tokens }) {
+function createAuthService({
+  userRepository,
+  hashPassword,
+  comparePassword,
+  tokens,
+  googleService,
+}) {
   const hash = hashPassword || ((pw) => bcrypt.hash(pw, 12));
   const compare = comparePassword || ((pw, hashValue) => bcrypt.compare(pw, hashValue));
   const issue = tokens || issueTokens;
+  const google = googleService || createGoogleService();
 
   async function register(input = {}) {
     const { errors, name, email, password } = validateRegistration(input);
@@ -47,6 +55,7 @@ function createAuthService({ userRepository, hashPassword, comparePassword, toke
       passwordHash: await hash(password),
       role: 'merchant',
       emailVerified: false,
+      authProvider: 'local',
       termsAcceptedAt: new Date(),
       termsVersion: CURRENT_TERMS_VERSION,
     });
@@ -58,12 +67,79 @@ function createAuthService({ userRepository, hashPassword, comparePassword, toke
     const password = String(input.password || '');
     const user = email ? await userRepository.findByEmail(email) : null;
     // Generic error: never reveal whether the email exists (D-09).
-    const ok = user && password ? await compare(password, user.passwordHash) : false;
+    // Google-only accounts have no password hash and cannot password-login.
+    const ok =
+      user && password && user.passwordHash ? await compare(password, user.passwordHash) : false;
     if (!ok) throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
     return { user: publicUser(user), ...issue(user) };
   }
 
-  return { register, login };
+  function getGoogleAuthUrl({ termsAccepted } = {}) {
+    return google.getAuthorizationUrl({ termsAccepted: termsAccepted === true });
+  }
+
+  // Google callback + account linking (RA-03, S1-19/S1-20, D-09):
+  // - Google email must be verified by Google.
+  // - Same verified email links Google to the existing verified account.
+  // - An existing UNVERIFIED account is never silently merged: refused.
+  // - A new account is created only when terms were accepted.
+  async function googleCallback({ code, state, termsAccepted } = {}) {
+    if (!code) throw new AppError(400, 'Authorization code is required', 'VALIDATION_ERROR');
+    const stateData = google.decodeState(state);
+    const terms = termsAccepted === true || stateData.termsAccepted === true;
+    const profile = await google.fetchProfile(code);
+    if (!profile.emailVerified) {
+      throw new AppError(403, 'Google account email is not verified', 'GOOGLE_EMAIL_UNVERIFIED');
+    }
+
+    if (userRepository.findByGoogleId) {
+      const byGoogleId = await userRepository.findByGoogleId(profile.googleId);
+      if (byGoogleId) return { user: publicUser(byGoogleId), ...issue(byGoogleId) };
+    }
+
+    const existing = await userRepository.findByEmail(profile.email);
+    if (existing) {
+      if (!existing.emailVerified) {
+        throw new AppError(
+          409,
+          'An unverified account with this email already exists; ' +
+            'verify that account before linking Google',
+          'ACCOUNT_EMAIL_UNVERIFIED',
+        );
+      }
+      if (existing.googleId && existing.googleId !== profile.googleId) {
+        throw new AppError(
+          409,
+          'This account is already linked to a different Google account',
+          'GOOGLE_ACCOUNT_CONFLICT',
+        );
+      }
+      const linked =
+        (await userRepository.update(existing._id || existing.id, {
+          googleId: profile.googleId,
+          authProvider: existing.authProvider === 'google' ? 'google' : 'local+google',
+        })) || existing;
+      return { user: publicUser(linked), ...issue(linked) };
+    }
+
+    if (!terms) {
+      throw new AppError(400, 'Terms acceptance is required', 'TERMS_REQUIRED');
+    }
+    const user = await userRepository.create({
+      name: profile.name || profile.email.split('@')[0],
+      email: profile.email,
+      passwordHash: null,
+      role: 'merchant',
+      emailVerified: true,
+      googleId: profile.googleId,
+      authProvider: 'google',
+      termsAcceptedAt: new Date(),
+      termsVersion: CURRENT_TERMS_VERSION,
+    });
+    return { user: publicUser(user), ...issue(user) };
+  }
+
+  return { register, login, getGoogleAuthUrl, googleCallback };
 }
 
 function publicUser(user) {
@@ -73,6 +149,7 @@ function publicUser(user) {
     email: user.email,
     role: user.role || 'merchant',
     emailVerified: Boolean(user.emailVerified),
+    authProvider: user.authProvider || 'local',
     termsAcceptedAt: user.termsAcceptedAt,
     termsVersion: user.termsVersion,
   };
