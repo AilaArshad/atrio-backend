@@ -6,6 +6,7 @@ const tokenService = require('./token.service');
 const { createInMemorySessionRepository } = require('../repositories/session.repository');
 const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
+const { createLoginAttemptService, lockedError } = require('./loginAttempt.service');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
@@ -55,6 +56,7 @@ function createAuthService({
   tokens,
   mailService,
   googleService,
+  loginAttempts,
   logger = console,
   now = () => new Date(),
 }) {
@@ -69,6 +71,9 @@ function createAuthService({
   // pretending sessions persist across restarts in production wiring.
   const sessions = sessionRepository || createInMemorySessionRepository();
   const google = googleService || createGoogleService();
+  // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
+  // supply a fake clock / config and reset state between cases.
+  const attempts = loginAttempts || createLoginAttemptService();
 
   // Creates a server-side session and the refresh token bound to it. Only
   // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
@@ -186,13 +191,32 @@ function createAuthService({
   async function login(input = {}, meta = {}) {
     const email = normalizeEmail(input.email);
     const password = String(input.password || '');
+    // Locked account+IP pairs are refused before the password is checked
+    // and before any session is created, so the response never reveals
+    // whether the password was correct. Unknown emails accumulate
+    // failures and lock out identically, so it does not reveal whether
+    // the account exists either.
+    const lock = attempts.check(email, meta.ip);
+    if (lock.locked) throw lockedError(lock.retryAfterSeconds);
     const user = email ? await userRepository.findByEmail(email) : null;
     // Generic error: never reveal whether the email exists (D-09).
-    // Google-only accounts have no password hash and cannot password-login.
+    // Google-only accounts have no password hash and cannot password-login;
+    // that generic refusal counts as a failure, exactly like an unknown
+    // email or a wrong password.
     const ok =
       user && password && user.passwordHash ? await compare(password, user.passwordHash) : false;
-    if (!ok) throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
-    return signIn(user, meta);
+    if (!ok) {
+      const after = attempts.recordFailure(email, meta.ip);
+      // The failure that reaches the threshold starts the lockout and is
+      // itself answered 429 with retry-after; earlier failures stay 401.
+      if (after.locked) throw lockedError(after.retryAfterSeconds);
+      throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
+    }
+    // Session creation is part of success: only reset the counter/level
+    // once the session-bound sign-in has actually completed.
+    const result = await signIn(user, meta);
+    attempts.recordSuccess(email, meta.ip);
+    return result;
   }
 
   // Rotating refresh (S1-34/S1-37, RA-07): the presented refresh token is
@@ -442,6 +466,7 @@ function createAuthService({
     resetPassword,
     userRepository,
     sessionRepository: sessions,
+    loginAttempts: attempts,
   };
 }
 
