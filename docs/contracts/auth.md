@@ -22,13 +22,45 @@ triggers a verification email; registration still succeeds if sending fails.
 Request: `{ email, password }`
 
 - `200 { user, accessToken, refreshToken, tokenType: "Bearer" }`
-  Access token short-lived (default 15m), refresh default 7d; rotation on
-  refresh endpoint is a later task. Tokens carry the user's
-  `tokenVersion`; a password reset increments it and invalidates tokens
-  issued before the reset.
+  Access token is a short-lived JWT (default 15m) carrying the session id,
+  family id and the user's `tokenVersion`. The refresh token is opaque
+  (default 7d) and bound to a server-side session record; only its SHA-256
+  hash is stored. A password reset increments `tokenVersion`, revokes all
+  sessions, and invalidates tokens issued before the reset.
 - `401 INVALID_CREDENTIALS` — generic "Invalid email or password" for both
   unknown email and wrong password. Google-only accounts (no password)
   cannot password-login and get the same generic error.
+
+## POST /api/auth/refresh (RA-07, S1-34/S1-37)
+
+Request: `{ refreshToken }`
+
+Rotating refresh: each refresh token is single-use. A successful refresh
+invalidates the presented token and issues a new refresh token in the same
+session family, plus a new access token.
+
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer" }` — clients
+  must replace their stored refresh token with the returned one.
+- `401 INVALID_REFRESH_TOKEN` — generic refusal for unknown, expired,
+  revoked, or reused tokens. Presenting an already-rotated token is treated
+  as token theft: the entire session family is revoked and the user must
+  log in again. Refresh tokens issued before a password reset are refused.
+
+## POST /api/auth/logout (RA-07, S1-34/S1-37)
+
+Auth: `Authorization: Bearer <accessToken>` required. Optional body:
+`{ refreshToken }` (also revokes that token's family when it belongs to the
+caller).
+
+Revokes the caller's current session family; any refresh token from that
+family is refused afterwards. Logout is idempotent — an already-revoked or
+unknown session still returns success. The access token itself remains
+valid until its short expiry, but it can no longer be refreshed.
+
+- `200 { message: "Logged out successfully" }`
+- `401 UNAUTHORIZED` — no bearer token
+- `401 INVALID_TOKEN` — invalid/expired token, or issued before a password
+  reset
 
 ## GET /api/auth/verify-email?token=<token> (RA-01, S1-13)
 
@@ -83,7 +115,10 @@ Linking rules (D-09):
   recorded with timestamp + version) ONLY if terms were accepted.
 
 - `200 { user, accessToken, refreshToken, tokenType: "Bearer" }` — same
-  shape as login, for new, linked, and returning Google accounts.
+  shape as login, for new, linked, and returning Google accounts. Like
+  login, a successful Google sign-in creates a server-side session; the
+  refresh token is opaque, session-bound, and rotates via
+  `POST /api/auth/refresh`.
   `user.authProvider` is `"local"`, `"google"`, or `"local+google"`.
 - `400 VALIDATION_ERROR` — missing `code`.
 - `400 INVALID_OAUTH_STATE` — state with an invalid signature.
@@ -119,9 +154,9 @@ match, common passwords rejected (`400 VALIDATION_ERROR`; the token is not
 consumed by a rejected password).
 
 - `200 { message }` — password updated, token cleared (single-use), and all
-  existing sessions signed out: the user's `tokenVersion` is incremented,
-  so access/refresh tokens issued before the reset are rejected. The old
-  password no longer works.
+  existing sessions signed out: the user's `tokenVersion` is incremented
+  and every server-side session is revoked, so access/refresh tokens
+  issued before the reset are rejected. The old password no longer works.
 - `400 INVALID_RESET_TOKEN` — unknown, expired, or already-used token
   (same generic message for all three).
 

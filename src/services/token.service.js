@@ -1,42 +1,89 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
-function issueTokens(user) {
-  const accessSecret = process.env.JWT_ACCESS_SECRET;
-  const refreshSecret = process.env.JWT_REFRESH_SECRET;
-  if (!accessSecret || !refreshSecret) {
+// Access tokens are short-lived JWTs. Refresh tokens are opaque random
+// strings bound to a server-side Session record (S1-34/S1-37, RA-07); only
+// their SHA-256 hash is stored, so no refresh signing secret is needed.
+// Access tokens also carry the user's tokenVersion: a password reset
+// increments the stored version, invalidating tokens issued before it
+// (RA-06), which the auth middleware checks against the user record.
+function accessSecret() {
+  const secret = process.env.JWT_ACCESS_SECRET;
+  if (!secret) {
     const err = new Error('JWT secrets are not configured');
     err.status = 500;
     throw err;
   }
+  return secret;
+}
+
+function issueAccessToken(user, session) {
   const payload = {
     sub: String(user._id || user.id),
     role: user.role || 'merchant',
-    // Checked against the user record by the auth middleware; a password
-    // reset increments the stored version, invalidating older tokens.
+    type: 'access',
     tokenVersion: user.tokenVersion || 0,
   };
-  const accessToken = jwt.sign(payload, accessSecret, {
+  if (session) {
+    payload.sid = String(session._id || session.id);
+    payload.familyId = session.familyId;
+  }
+  return jwt.sign(payload, accessSecret(), {
     expiresIn: process.env.ACCESS_TOKEN_TTL || '15m',
   });
-  const refreshToken = jwt.sign(payload, refreshSecret, {
-    expiresIn: process.env.REFRESH_TOKEN_TTL || '7d',
-  });
-  return { accessToken, refreshToken, tokenType: 'Bearer' };
 }
 
 function verifyAccessToken(token) {
-  return jwt.verify(token, process.env.JWT_ACCESS_SECRET);
+  const payload = jwt.verify(token, accessSecret());
+  if (payload.type && payload.type !== 'access') {
+    throw new Error('Not an access token');
+  }
+  return payload;
 }
 
-function verifyRefreshToken(token) {
-  return jwt.verify(token, process.env.JWT_REFRESH_SECRET);
+function generateRefreshToken() {
+  return crypto.randomBytes(48).toString('base64url');
+}
+
+function hashRefreshToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+const TTL_UNITS_MS = { s: 1000, m: 60 * 1000, h: 60 * 60 * 1000, d: 24 * 60 * 60 * 1000 };
+
+// REFRESH_TOKEN_TTL accepts e.g. '7d', '12h', '30m', or a number of seconds.
+function refreshTokenTtlMs() {
+  const raw = String(process.env.REFRESH_TOKEN_TTL || '7d').trim();
+  const match = /^(\d+)([smhd])?$/.exec(raw);
+  if (!match) return 7 * TTL_UNITS_MS.d;
+  const value = Number(match[1]);
+  return match[2] ? value * TTL_UNITS_MS[match[2]] : value * 1000;
+}
+
+// Backwards-compatible helper: issues a token pair without a session record.
+// Login/Google/refresh in auth.service use the session-bound flow instead,
+// so a refresh token from here has no session and cannot be refreshed.
+function issueTokens(user, session) {
+  return {
+    accessToken: issueAccessToken(user, session),
+    refreshToken: generateRefreshToken(),
+    tokenType: 'Bearer',
+  };
 }
 
 // A token is current only if it was issued at the user's present
-// tokenVersion. Refresh-token validation must apply the same check when the
-// refresh endpoint lands, so pre-reset refresh tokens cannot mint sessions.
+// tokenVersion. Refresh applies the same check via the session record, so
+// pre-reset refresh tokens cannot mint sessions.
 function isTokenVersionCurrent(payload, user) {
   return Boolean(payload && user) && (payload.tokenVersion || 0) === (user.tokenVersion || 0);
 }
 
-module.exports = { issueTokens, verifyAccessToken, verifyRefreshToken, isTokenVersionCurrent };
+module.exports = {
+  issueTokens,
+  issueAccessToken,
+  verifyAccessToken,
+  generateRefreshToken,
+  hashRefreshToken,
+  refreshTokenTtlMs,
+  isTokenVersionCurrent,
+};

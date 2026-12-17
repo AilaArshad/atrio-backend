@@ -10,7 +10,12 @@ function createMongooseUserRepository(model = User) {
         .lean();
     },
     async findById(id) {
-      return model.findById(id).lean();
+      try {
+        return await model.findById(id).lean();
+      } catch (err) {
+        if (err.name === 'CastError') return null;
+        throw err;
+      }
     },
     async findByGoogleId(googleId) {
       return model.findOne({ googleId }).lean();
@@ -28,7 +33,13 @@ function createMongooseUserRepository(model = User) {
         .lean();
     },
     async update(id, data) {
-      const doc = await model.findByIdAndUpdate(id, data, { new: true }).lean();
+      let doc;
+      try {
+        doc = await model.findByIdAndUpdate(id, data, { new: true }).lean();
+      } catch (err) {
+        if (err.name === 'CastError') return null;
+        throw err;
+      }
       if (doc) {
         delete doc.passwordHash;
         delete doc.emailVerificationTokenHash;
