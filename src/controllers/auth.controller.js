@@ -4,6 +4,13 @@ function parseTermsAccepted(value) {
   return value === true || value === 'true';
 }
 
+function requestMeta(req) {
+  return {
+    userAgent: req.get ? req.get('user-agent') : undefined,
+    ip: req.ip,
+  };
+}
+
 function createAuthController(authService) {
   async function register(req, res, next) {
     try {
@@ -16,7 +23,30 @@ function createAuthController(authService) {
 
   async function login(req, res, next) {
     try {
-      const result = await authService.login(req.body || {});
+      const result = await authService.login(req.body || {}, requestMeta(req));
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function refresh(req, res, next) {
+    try {
+      const result = await authService.refresh(req.body || {}, requestMeta(req));
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function logout(req, res, next) {
+    try {
+      const result = await authService.logout({
+        userId: req.user && (req.user._id || req.user.id),
+        sessionId: (req.auth && req.auth.sid) || (req.user && req.user.sessionId),
+        familyId: (req.auth && req.auth.familyId) || (req.user && req.user.familyId),
+        refreshToken: req.body && req.body.refreshToken,
+      });
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -54,11 +84,14 @@ function createAuthController(authService) {
 
   async function googleCallback(req, res, next) {
     try {
-      const result = await authService.googleCallback({
-        code: req.query.code,
-        state: req.query.state,
-        termsAccepted: parseTermsAccepted(req.query.termsAccepted),
-      });
+      const result = await authService.googleCallback(
+        {
+          code: req.query.code,
+          state: req.query.state,
+          termsAccepted: parseTermsAccepted(req.query.termsAccepted),
+        },
+        requestMeta(req),
+      );
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -91,6 +124,8 @@ function createAuthController(authService) {
   return {
     register,
     login,
+    refresh,
+    logout,
     verifyEmail,
     resendVerification,
     google,

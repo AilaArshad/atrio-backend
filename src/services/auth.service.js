@@ -2,7 +2,8 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const AppError = require('../utils/AppError');
 const { isCommonPassword } = require('../utils/commonPasswords');
-const { issueTokens } = require('./token.service');
+const tokenService = require('./token.service');
+const { createInMemorySessionRepository } = require('../repositories/session.repository');
 const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
 
@@ -48,6 +49,7 @@ function hashToken(token) {
 
 function createAuthService({
   userRepository,
+  sessionRepository,
   hashPassword,
   comparePassword,
   tokens,
@@ -59,8 +61,53 @@ function createAuthService({
   const mail = mailService || createMailService({ logger });
   const hash = hashPassword || ((pw) => bcrypt.hash(pw, 12));
   const compare = comparePassword || ((pw, hashValue) => bcrypt.compare(pw, hashValue));
-  const issue = tokens || issueTokens;
+  // `tokens` may inject (part of) the token.service interface in tests.
+  const tokenSvc =
+    tokens && typeof tokens === 'object' ? { ...tokenService, ...tokens } : tokenService;
+  // Routes inject the Mongoose session repository; the in-memory fallback
+  // keeps the service usable standalone (tests, no-DB dev) without silently
+  // pretending sessions persist across restarts in production wiring.
+  const sessions = sessionRepository || createInMemorySessionRepository();
   const google = googleService || createGoogleService();
+
+  // Creates a server-side session and the refresh token bound to it. Only
+  // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
+  // The user's current tokenVersion is recorded so a later password reset
+  // (which increments it) also invalidates this session's refresh token.
+  async function createSession(user, familyId, meta = {}) {
+    const refreshToken = tokenSvc.generateRefreshToken();
+    const issuedAt = now();
+    const session = await sessions.create({
+      user: user._id || user.id,
+      familyId: familyId || crypto.randomUUID(),
+      refreshTokenHash: tokenSvc.hashRefreshToken(refreshToken),
+      expiresAt: new Date(issuedAt.getTime() + tokenSvc.refreshTokenTtlMs()),
+      tokenVersion: user.tokenVersion || 0,
+      revoked: false,
+      revokedAt: null,
+      revokedReason: null,
+      lastUsedAt: issuedAt,
+      userAgent: meta.userAgent ? String(meta.userAgent).slice(0, 512) : null,
+      ip: meta.ip ? String(meta.ip).slice(0, 64) : null,
+    });
+    return { session, refreshToken };
+  }
+
+  function tokenResponse(user, session, refreshToken) {
+    return {
+      user: publicUser(user),
+      accessToken: tokenSvc.issueAccessToken(user, session),
+      refreshToken,
+      tokenType: 'Bearer',
+    };
+  }
+
+  // Every successful sign-in (password login or Google) starts a session
+  // family and returns the same response shape as before.
+  async function signIn(user, meta = {}) {
+    const { session, refreshToken } = await createSession(user, null, meta);
+    return tokenResponse(user, session, refreshToken);
+  }
 
   // Single-use expiring verification token (S1-13). Only the SHA-256 hash is
   // stored; issuing a new token overwrites the old hash, invalidating it.
@@ -136,7 +183,7 @@ function createAuthService({
     };
   }
 
-  async function login(input = {}) {
+  async function login(input = {}, meta = {}) {
     const email = normalizeEmail(input.email);
     const password = String(input.password || '');
     const user = email ? await userRepository.findByEmail(email) : null;
@@ -145,7 +192,105 @@ function createAuthService({
     const ok =
       user && password && user.passwordHash ? await compare(password, user.passwordHash) : false;
     if (!ok) throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
-    return { user: publicUser(user), ...issue(user) };
+    return signIn(user, meta);
+  }
+
+  // Rotating refresh (S1-34/S1-37, RA-07): the presented refresh token is
+  // single-use. Success invalidates it and issues a new refresh token in
+  // the same session family plus a new access token. Reuse of an
+  // already-rotated token is treated as theft: the entire family is
+  // revoked. Unknown/expired/revoked tokens all get the same generic 401.
+  async function refresh(input = {}, meta = {}) {
+    const invalid = () =>
+      new AppError(401, 'Invalid or expired refresh token', 'INVALID_REFRESH_TOKEN');
+    const presented = String(input.refreshToken || '');
+    if (!presented) throw invalid();
+    const session = await sessions.findByRefreshTokenHash(tokenSvc.hashRefreshToken(presented));
+    if (!session) throw invalid();
+
+    if (session.revoked) {
+      if (session.revokedReason === 'rotated') {
+        await sessions.revokeFamily(session.familyId, {
+          revoked: true,
+          revokedAt: now(),
+          revokedReason: 'reuse_detected',
+        });
+      }
+      throw invalid();
+    }
+    if (new Date(session.expiresAt).getTime() <= now().getTime()) throw invalid();
+
+    const user = userRepository.findById ? await userRepository.findById(session.user) : null;
+    if (userRepository.findById && !user) throw invalid();
+    // Sign-out-everywhere on password reset (RA-06): the reset increments
+    // tokenVersion and revokes all sessions; this check also refuses a
+    // session issued before a reset even if its record was not revoked.
+    if (user && (session.tokenVersion || 0) !== (user.tokenVersion || 0)) {
+      await sessions.revokeFamily(session.familyId, {
+        revoked: true,
+        revokedAt: now(),
+        revokedReason: 'password_reset',
+      });
+      throw invalid();
+    }
+    const effectiveUser = user || { _id: session.user, role: 'merchant' };
+
+    // Claim the old session first (atomic in the Mongoose repository) so a
+    // concurrent refresh with the same token cannot also succeed; the loser
+    // is treated as reuse and revokes the family.
+    const claimed = await sessions.revokeIfActive(session._id || session.id, {
+      revoked: true,
+      revokedAt: now(),
+      revokedReason: 'rotated',
+      lastUsedAt: now(),
+    });
+    if (!claimed) {
+      await sessions.revokeFamily(session.familyId, {
+        revoked: true,
+        revokedAt: now(),
+        revokedReason: 'reuse_detected',
+      });
+      throw invalid();
+    }
+
+    const { session: nextSession, refreshToken } = await createSession(
+      effectiveUser,
+      session.familyId,
+      meta,
+    );
+    await sessions.update(session._id || session.id, {
+      replacedBySessionId: nextSession._id || nextSession.id,
+    });
+    return tokenResponse(effectiveUser, nextSession, refreshToken);
+  }
+
+  // Revokes the caller's current session family. Idempotent and generic:
+  // unknown/already-revoked sessions still return success so logout never
+  // leaks session state. An optional refreshToken in the body revokes that
+  // token's family too, when it belongs to the caller.
+  async function logout({ userId, sessionId, familyId, refreshToken } = {}) {
+    const families = new Set();
+    if (sessionId) {
+      const session = await sessions.findById(sessionId);
+      if (session && String(session.user) === String(userId)) families.add(session.familyId);
+      else if (!session && familyId) families.add(familyId);
+    } else if (familyId) {
+      families.add(familyId);
+    }
+    if (refreshToken) {
+      const session = await sessions.findByRefreshTokenHash(
+        tokenSvc.hashRefreshToken(String(refreshToken)),
+      );
+      if (session && String(session.user) === String(userId)) families.add(session.familyId);
+    }
+    for (const family of families) {
+      await sessions.revokeFamily(family, {
+        revoked: true,
+        revokedAt: now(),
+        revokedReason: 'logout',
+      });
+    }
+    return { message: 'Logged out successfully' };
   }
 
   function getGoogleAuthUrl({ termsAccepted } = {}) {
@@ -157,7 +302,7 @@ function createAuthService({
   // - Same verified email links Google to the existing verified account.
   // - An existing UNVERIFIED account is never silently merged: refused.
   // - A new account is created only when terms were accepted.
-  async function googleCallback({ code, state, termsAccepted } = {}) {
+  async function googleCallback({ code, state, termsAccepted } = {}, meta = {}) {
     if (!code) throw new AppError(400, 'Authorization code is required', 'VALIDATION_ERROR');
     const stateData = google.decodeState(state);
     const terms = termsAccepted === true || stateData.termsAccepted === true;
@@ -168,7 +313,7 @@ function createAuthService({
 
     if (userRepository.findByGoogleId) {
       const byGoogleId = await userRepository.findByGoogleId(profile.googleId);
-      if (byGoogleId) return { user: publicUser(byGoogleId), ...issue(byGoogleId) };
+      if (byGoogleId) return signIn(byGoogleId, meta);
     }
 
     const existing = await userRepository.findByEmail(profile.email);
@@ -193,7 +338,7 @@ function createAuthService({
           googleId: profile.googleId,
           authProvider: existing.authProvider === 'google' ? 'google' : 'local+google',
         })) || existing;
-      return { user: publicUser(linked), ...issue(linked) };
+      return signIn(linked, meta);
     }
 
     if (!terms) {
@@ -211,7 +356,7 @@ function createAuthService({
       termsAcceptedAt: new Date(),
       termsVersion: CURRENT_TERMS_VERSION,
     });
-    return { user: publicUser(user), ...issue(user) };
+    return signIn(user, meta);
   }
 
   // RA-06 (S1-31): always the same generic response, whether or not an
@@ -270,18 +415,33 @@ function createAuthService({
       passwordResetExpiresAt: null,
       tokenVersion: (user.tokenVersion || 0) + 1,
     });
+    // Sign out everywhere (RA-06): revoke every session family so no
+    // pre-reset refresh token can mint a new session. The tokenVersion
+    // increment above additionally rejects pre-reset access tokens in the
+    // auth middleware and pre-reset sessions at refresh time.
+    if (sessions.revokeAllForUser) {
+      await sessions.revokeAllForUser(user._id || user.id, {
+        revoked: true,
+        revokedAt: now(),
+        revokedReason: 'password_reset',
+      });
+    }
     return { message: 'Password has been reset. Please sign in with your new password.' };
   }
 
   return {
     register,
     login,
+    refresh,
+    logout,
     verifyEmail,
     resendVerification,
     getGoogleAuthUrl,
     googleCallback,
     forgotPassword,
     resetPassword,
+    userRepository,
+    sessionRepository: sessions,
   };
 }
 
