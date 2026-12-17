@@ -95,7 +95,6 @@ Linking rules (D-09):
   Google account.
 - `500 GOOGLE_NOT_CONFIGURED`, `502 GOOGLE_AUTH_FAILED` — Google token/
   profile request failed.
-  unknown email and wrong password.
 
 ## POST /api/auth/forgot-password (RA-06, S1-31)
 
