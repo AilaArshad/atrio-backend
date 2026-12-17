@@ -4,10 +4,16 @@ const User = require('../models/User');
 function createMongooseUserRepository(model = User) {
   return {
     async findByEmail(email) {
-      return model.findOne({ email }).select('+passwordHash').lean();
+      return model.findOne({ email }).select('+passwordHash +emailVerificationTokenHash').lean();
     },
     async findByGoogleId(googleId) {
       return model.findOne({ googleId }).lean();
+    },
+    async findByVerificationTokenHash(hash) {
+      return model
+        .findOne({ emailVerificationTokenHash: hash })
+        .select('+emailVerificationTokenHash')
+        .lean();
     },
     async update(id, data) {
       const doc = await model.findByIdAndUpdate(id, data, { new: true }).lean();

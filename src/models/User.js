@@ -34,6 +34,8 @@ const userSchema = new mongoose.Schema(
       enum: ['local', 'google', 'local+google'],
       default: 'local',
     },
+    emailVerificationTokenHash: { type: String, default: null, select: false },
+    emailVerificationExpiresAt: { type: Date, default: null },
     termsAcceptedAt: { type: Date, required: true },
     termsVersion: { type: String, required: true },
   },

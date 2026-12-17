@@ -14,7 +14,8 @@ Password stored only as bcrypt hash; never returned.
 - `201 { user: { id, name, email, role, emailVerified: false, authProvider: "local", termsAcceptedAt, termsVersion } }`
 - `400 VALIDATION_ERROR`, `409 EMAIL_EXISTS`
 
-Email verification (RA-03) is required before publishing/AI quota (D-09).
+Email verification is required before publishing/AI quota (D-09). Registration
+triggers a verification email; registration still succeeds if sending fails.
 
 ## POST /api/auth/login (RA-04, S1-23/S1-24)
 
@@ -26,6 +27,22 @@ Request: `{ email, password }`
 - `401 INVALID_CREDENTIALS` — generic "Invalid email or password" for both
   unknown email and wrong password. Google-only accounts (no password)
   cannot password-login and get the same generic error.
+
+## GET /api/auth/verify-email?token=<token> (RA-01, S1-13)
+
+Single-use, expiring (24h default) verification link. Only the token hash is
+stored server-side.
+
+- `200 { email, emailVerified: true }`
+- `400 INVALID_VERIFICATION_TOKEN` — unknown, expired, or already-used token
+  (same generic message for all three).
+
+## POST /api/auth/resend-verification (RA-01, S1-13)
+
+Request: `{ email }`. Issuing a new link invalidates the previous one.
+
+- Always `200 { message }` with the same generic message, whether or not an
+  unverified account exists for that email (no account-existence leak).
 
 ## GET /api/auth/google (RA-03, S1-19)
 

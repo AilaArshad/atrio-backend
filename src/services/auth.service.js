@@ -1,7 +1,9 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const AppError = require('../utils/AppError');
 const { isCommonPassword } = require('../utils/commonPasswords');
 const { issueTokens } = require('./token.service');
+const { createMailService } = require('./mail.service');
 const { createGoogleService } = require('./google.service');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -30,17 +32,38 @@ function validateRegistration(input) {
   return { errors, name, email, password };
 }
 
+const VERIFICATION_TTL_MS = Number(process.env.EMAIL_VERIFICATION_TTL_HOURS || 24) * 60 * 60 * 1000;
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
 function createAuthService({
   userRepository,
   hashPassword,
   comparePassword,
   tokens,
+  mailService,
   googleService,
+  logger = console,
+  now = () => new Date(),
 }) {
+  const mail = mailService || createMailService({ logger });
   const hash = hashPassword || ((pw) => bcrypt.hash(pw, 12));
   const compare = comparePassword || ((pw, hashValue) => bcrypt.compare(pw, hashValue));
   const issue = tokens || issueTokens;
   const google = googleService || createGoogleService();
+
+  // Single-use expiring verification token (S1-13). Only the SHA-256 hash is
+  // stored; issuing a new token overwrites the old hash, invalidating it.
+  async function issueVerification(user) {
+    const token = crypto.randomBytes(32).toString('hex');
+    await userRepository.update(user._id || user.id, {
+      emailVerificationTokenHash: hashToken(token),
+      emailVerificationExpiresAt: new Date(now().getTime() + VERIFICATION_TTL_MS),
+    });
+    await mail.sendVerificationEmail({ to: user.email, name: user.name, token });
+  }
 
   async function register(input = {}) {
     const { errors, name, email, password } = validateRegistration(input);
@@ -59,7 +82,49 @@ function createAuthService({
       termsAcceptedAt: new Date(),
       termsVersion: CURRENT_TERMS_VERSION,
     });
+    // Registration must not fail if verification email sending fails
+    // (e.g. provider review pause); log and let the merchant resend.
+    try {
+      await issueVerification(user);
+    } catch (err) {
+      logger.error('Verification email failed after registration:', err.message);
+    }
     return publicUser(user);
+  }
+
+  async function verifyEmail(token) {
+    const invalid = () =>
+      new AppError(
+        400,
+        'Verification link is invalid or has expired',
+        'INVALID_VERIFICATION_TOKEN',
+      );
+    if (!token) throw invalid();
+    const user = await userRepository.findByVerificationTokenHash(hashToken(token));
+    if (!user || !user.emailVerificationExpiresAt) throw invalid();
+    if (new Date(user.emailVerificationExpiresAt).getTime() < now().getTime()) throw invalid();
+    await userRepository.update(user._id || user.id, {
+      emailVerified: true,
+      emailVerificationTokenHash: null,
+      emailVerificationExpiresAt: null,
+    });
+    return { email: user.email, emailVerified: true };
+  }
+
+  async function resendVerification(input = {}) {
+    const email = normalizeEmail(input.email);
+    const user = email ? await userRepository.findByEmail(email) : null;
+    if (user && !user.emailVerified) {
+      try {
+        await issueVerification(user);
+      } catch (err) {
+        logger.error('Verification email resend failed:', err.message);
+      }
+    }
+    // Generic response: never reveal whether the account exists.
+    return {
+      message: 'If an unverified account exists for this email, a verification link has been sent.',
+    };
   }
 
   async function login(input = {}) {
@@ -139,7 +204,14 @@ function createAuthService({
     return { user: publicUser(user), ...issue(user) };
   }
 
-  return { register, login, getGoogleAuthUrl, googleCallback };
+  return {
+    register,
+    login,
+    verifyEmail,
+    resendVerification,
+    getGoogleAuthUrl,
+    googleCallback,
+  };
 }
 
 function publicUser(user) {
@@ -155,4 +227,4 @@ function publicUser(user) {
   };
 }
 
-module.exports = { createAuthService, validateRegistration, CURRENT_TERMS_VERSION };
+module.exports = { createAuthService, validateRegistration, CURRENT_TERMS_VERSION, hashToken };
