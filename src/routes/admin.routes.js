@@ -17,6 +17,11 @@ function createAdminRoutes({ authService, adminService, userRepository, loginAtt
   const router = express.Router();
 
   router.post('/auth/login', createLoginRateLimit(service.loginAttempts), controller.login);
+  router.post(
+    '/auth/support-login',
+    createLoginRateLimit(service.loginAttempts),
+    controller.supportLogin,
+  );
   router.post('/auth/2fa/enrol', requireEnrolmentAuth, controller.enrolTotp);
   router.post('/auth/2fa/enroll', requireEnrolmentAuth, controller.enrolTotp);
   router.post('/auth/2fa/verify', requireEnrolmentAuth, controller.verifyTotp);
@@ -28,6 +33,29 @@ function createAdminRoutes({ authService, adminService, userRepository, loginAtt
     requireRole('super_admin'),
     requireTwoFactorVerified,
     controller.createSupportInvite,
+  );
+  // Role matrix (S1-50/S1-51): status support+admin read-only; suspend/plan
+  // super_admin only (501 stubs until AD epic). All require 2FA session.
+  router.get(
+    '/status',
+    requireAuth,
+    requireRole(...ADMIN_ROLES),
+    requireTwoFactorVerified,
+    controller.status,
+  );
+  router.post(
+    '/stores/:id/suspend',
+    requireAuth,
+    requireRole('super_admin'),
+    requireTwoFactorVerified,
+    controller.suspendStore,
+  );
+  router.put(
+    '/plans/:id',
+    requireAuth,
+    requireRole('super_admin'),
+    requireTwoFactorVerified,
+    controller.updatePlan,
   );
   router.get(
     '/me',

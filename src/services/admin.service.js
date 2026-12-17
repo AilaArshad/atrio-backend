@@ -213,7 +213,76 @@ function createAdminService({
     };
   }
 
-  return { adminLogin, enrolTotp, verifyTotpEnrolment, userRepository, loginAttempts: attempts };
+  // Support sign-in (S1-49..S1-51, D-09): platform_support ONLY, password +
+  // mandatory TOTP. Merchant and super_admin credentials are refused with
+  // the same generic error as a wrong password / unknown email, and count
+  // as lockout failures identically, so the endpoint reveals neither the
+  // account's existence nor its role. No Google sign-in exists for support.
+  // An unenrolled support account (password correct, TOTP not set up) gets
+  // the enrolment-required limited state with an enrolment token (usable
+  // only on the 2FA enrolment endpoints) and NO session/tokens. Missing or
+  // wrong TOTP codes are refused and counted as failures, so guessing codes
+  // locks out like guessing passwords.
+  async function supportLogin(input = {}, meta = {}) {
+    const email = String(input.email || '')
+      .trim()
+      .toLowerCase();
+    const password = String(input.password || '');
+    const totpCode = String(input.totpCode || '').trim();
+    const lock = attempts.check(email, meta.ip);
+    if (lock.locked) throw lockedError(lock.retryAfterSeconds);
+    const fail = () => {
+      const after = attempts.recordFailure(email, meta.ip);
+      if (after.locked) throw lockedError(after.retryAfterSeconds);
+    };
+    const user = email ? await userRepository.findByEmail(email) : null;
+    const passwordOk =
+      user && password && user.passwordHash && user.role === 'platform_support'
+        ? await compare(password, user.passwordHash)
+        : false;
+    if (!passwordOk) {
+      fail();
+      throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
+    }
+    if (!user.totpEnabled || !user.totpSecretEncrypted) {
+      attempts.recordSuccess(email, meta.ip);
+      return {
+        enrolmentRequired: true,
+        totpEnrolmentRequired: true,
+        twoFactorEnrolmentRequired: true,
+        enrolmentToken: tokens.issueEnrolmentToken(user),
+        user: publicUser(user),
+      };
+    }
+    let secondFactorOk = false;
+    if (totpCode) {
+      try {
+        const secret = totpService.decryptTotpSecret(user.totpSecretEncrypted, { logger });
+        secondFactorOk = totpService.verifyTotpCode(secret, totpCode, {
+          atMs: now().getTime(),
+        });
+      } catch (err) {
+        logger.error('TOTP verification failed:', err.message);
+        secondFactorOk = false;
+      }
+    }
+    if (!secondFactorOk) {
+      fail();
+      throw new AppError(401, 'A valid two-factor code is required', 'INVALID_TOTP');
+    }
+    const result = await authService.signIn(user, meta, { twoFactorVerified: true });
+    attempts.recordSuccess(email, meta.ip);
+    return { ...result, twoFactorVerified: true };
+  }
+
+  return {
+    adminLogin,
+    supportLogin,
+    enrolTotp,
+    verifyTotpEnrolment,
+    userRepository,
+    loginAttempts: attempts,
+  };
 }
 
 module.exports = { createAdminService };
