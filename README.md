@@ -47,6 +47,14 @@ successful login resets it. Locked logins return `429 ACCOUNT_LOCKED` with a
 (per-process, resets on restart, not shared between instances) behind the
 `loginAttempt` service interface, so a Redis/DB store can replace it later.
 
+## Documentation
+
+- `docs/contracts/` — API contract (source of truth for the frontend)
+- `docs/database-schema.md` — collections, tokens, roles, indexes (S1-4)
+- `docs/tenant-isolation.md` — cross-account isolation pattern (S1-5)
+- `docs/mail.md` — mail service interface and outcomes (S1-7)
+- `docs/provider-shortlist.md` — AI/cloud provider shortlist + spike plan (S1-9)
+
 ## Scripts
 
 | Command          | Description            |

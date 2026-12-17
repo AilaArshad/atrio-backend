@@ -9,7 +9,8 @@ const userSchema = new mongoose.Schema(
       unique: true,
       lowercase: true,
       trim: true,
-      index: true,
+      // unique already creates the index; a separate index:true would be a
+      // duplicate. One account per email (one store per merchant email).
     },
     // Required for local (password) accounts; Google-only accounts have none.
     passwordHash: {
@@ -24,6 +25,8 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: ['merchant', 'super_admin', 'platform_support'],
       default: 'merchant',
+      // findByRole (bootstrap/admin checks) must not scan every user (S1-4).
+      index: true,
     },
     emailVerified: { type: Boolean, default: false },
     // Google subject id; sparse so local-only accounts (no googleId) do not
@@ -56,6 +59,18 @@ const userSchema = new mongoose.Schema(
     termsVersion: { type: String, required: true },
   },
   { timestamps: true },
+);
+
+// Verification/reset lookups query by token hash (S1-4). Partial indexes:
+// only accounts with a live token are indexed, so the common null state
+// costs nothing and a hash lookup never scans the collection.
+userSchema.index(
+  { emailVerificationTokenHash: 1 },
+  { partialFilterExpression: { emailVerificationTokenHash: { $type: 'string' } } },
+);
+userSchema.index(
+  { passwordResetTokenHash: 1 },
+  { partialFilterExpression: { passwordResetTokenHash: { $type: 'string' } } },
 );
 
 module.exports = mongoose.models.User || mongoose.model('User', userSchema);
