@@ -188,7 +188,10 @@ describe('Mail service interface (S1-7)', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(4);
     for (const call of fetchImpl.mock.calls) {
       const body = JSON.parse(call[1].body);
-      expect(body.htmlContent).toContain('ATRIO');
+      expect(body.htmlContent).toContain(
+        '<img src="https://app.example.com/assets/atrio-logo.png" width="160" alt="Atrio"',
+      );
+      expect(body.htmlContent).not.toContain('<svg');
       expect(body.htmlContent).toContain('#9E2A2B');
       expect(body.htmlContent).toContain('Team Atrio');
       expect(body.htmlContent).toContain('AI E-Commerce Store Builder');

@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -43,6 +45,18 @@ function createApp({
   );
   app.use(express.json());
   app.use('/health', healthRoutes);
+  // Email logo (exact Atrio PNG) referenced by absolute URL in mail
+  // templates; Gmail strips inline SVG. Long cache: logo changes rarely.
+  // Stored base64 in-repo; decoded once and served as the exact PNG bytes.
+  const logoPng = Buffer.from(
+    fs.readFileSync(path.join(__dirname, 'assets', 'atrio-logo.png.b64'), 'utf8'),
+    'base64',
+  );
+  app.get('/assets/atrio-logo.png', (req, res) => {
+    res.set('Cache-Control', 'public, max-age=604800, immutable');
+    res.type('png');
+    res.send(logoPng);
+  });
   // One shared user/session store and login-attempt tracker for merchant and
   // admin auth, so lockout and sessions behave identically on both logins.
   // Injected services (tests) bring their own repositories/tracker.
