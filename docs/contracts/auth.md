@@ -190,6 +190,12 @@ stored server-side.
 On success a welcome email is sent (see "Welcome email" below). A failed
 welcome send never changes this response.
 
+The verification email links directly to this backend endpoint
+(`{BACKEND_URL}/api/auth/verify-email?token=...`; `BACKEND_URL` falls back
+to the `GOOGLE_REDIRECT_URI` origin, then `FRONTEND_URL`). Browser clicks
+(`Accept: text/html`) redirect to `{FRONTEND_URL}/login?verified=1` on
+success and `?verified=0` on failure; API clients keep the JSON above.
+
 ## POST /api/auth/resend-verification (RA-01, S1-13)
 
 Request: `{ email }`. Issuing a new link invalidates the previous one.
@@ -373,11 +379,11 @@ existing mail env names (`BREVO_API_KEY`, `BREVO_SENDER_EMAIL` /
 `EMAIL_FROM`, `FRONTEND_URL`) — no new `.env` variables.
 
 Trigger choice: sent **after email verification succeeds**
-(`GET /api/auth/verify-email`), not at registration. At registration the
-address is unproven — it may belong to someone else — and the account
-cannot publish or use AI quota yet, so a "welcome, you are ready" email
-would be both misdirected and wrong; verification is the first moment
-both are true. The verification token is single-use, so the welcome
+(`GET /api/auth/verify-email`), not at local registration. At registration
+the address is unproven. New accounts created already-verified via Google
+registration receive the same welcome email once at creation; Google
+login/link of an existing account never sends it. A failed welcome send
+(one retry) never fails verification or Google registration.
 email fires at most once per account through this path. Accounts created
 already-verified via Google sign-in do not receive it in this change.
 

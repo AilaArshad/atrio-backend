@@ -207,8 +207,9 @@ function createAuthService({
   // cannot publish or use AI quota yet, so a "welcome, you are ready"
   // email would be both misdirected and wrong; verification is the first
   // moment both are true. The verification token is single-use, so this
-  // fires at most once per account through this path. (Accounts created
-  // already-verified via Google do not get this email in this change.)
+  // fires at most once per account through this path. Accounts created
+  // already-verified via Google registration get the same welcome email
+  // at creation (see googleCallback); Google login/link never sends it.
   // One retry on failure, then log and give up: a failed/skipped welcome
   // email never fails or rolls back verification, which has already been
   // recorded before this runs. A skipped send (mail not configured) is
@@ -589,6 +590,9 @@ function createAuthService({
       termsAcceptedAt: new Date(),
       termsVersion: CURRENT_TERMS_VERSION,
     });
+    // New Google registration is already email-verified by Google, so the
+    // welcome email fires here (once, at creation). Failure is non-fatal.
+    await sendWelcomeEmailWithRetry(user);
     return signIn(user, meta);
   }
 

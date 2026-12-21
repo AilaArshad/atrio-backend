@@ -78,12 +78,26 @@ function createAuthController(authService, adminService) {
     }
   }
 
+  // Browser clicks from the verification email (Accept: text/html) are
+  // redirected to the frontend login page with ?verified=1/0; API clients
+  // keep the JSON contract unchanged.
+  function wantsHtml(req) {
+    const accept = (req.get && req.get('accept')) || '';
+    return accept.includes('text/html') && !accept.includes('application/json');
+  }
+  function loginRedirect(verified) {
+    const base = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
+    return `${base}/login?verified=${verified}`;
+  }
+
   async function verifyEmail(req, res, next) {
     try {
       const result = await authService.verifyEmail(req.query.token, requestMeta(req));
-      res.status(200).json(result);
+      if (wantsHtml(req)) return res.redirect(loginRedirect(1));
+      return res.status(200).json(result);
     } catch (err) {
-      next(err);
+      if (wantsHtml(req)) return res.redirect(loginRedirect(0));
+      return next(err);
     }
   }
 

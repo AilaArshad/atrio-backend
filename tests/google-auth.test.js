@@ -57,7 +57,7 @@ const googleProfile = {
   name: 'Google Merchant',
 };
 
-function testApp(profile = googleProfile, fetchOptions) {
+function testApp(profile = googleProfile, fetchOptions, mailService) {
   const repo = fakeRepository();
   const { fetchImpl, calls } = mockGoogleFetch(profile, fetchOptions);
   const googleService = createGoogleService({
@@ -66,7 +66,12 @@ function testApp(profile = googleProfile, fetchOptions) {
     clientSecret: 'test-client-secret',
     redirectUri: 'http://localhost:5000/api/auth/google/callback',
   });
-  const authService = createAuthService({ userRepository: repo, googleService });
+  const authService = createAuthService({
+    userRepository: repo,
+    googleService,
+    mailService,
+    logger: { error: () => {}, warn: () => {} },
+  });
   return { app: createApp({ authService }), repo, calls };
 }
 
@@ -307,5 +312,41 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
     expect(res.body.user.authProvider).toBe('google');
     expect(repo.users.size).toBe(1);
     expect(repo.users.get('merchant@example.com').googleId).toBe('google-sub-1');
+  });
+});
+
+describe('Google registration welcome email', () => {
+  it('new Google account gets welcome once; returning/linked login does not', async () => {
+    const welcome = [];
+    const mailService = {
+      async sendWelcomeEmail(m) {
+        welcome.push(m);
+        return { sent: true };
+      },
+    };
+    const { app, repo } = testApp(googleProfile, undefined, mailService);
+    const res = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    expect(res.status).toBe(200);
+    expect(welcome).toHaveLength(1);
+    expect(welcome[0].to).toBe(repo.users.get('merchant@example.com')?.email || welcome[0].to);
+    const again = await request(app).get('/api/auth/google/callback?code=auth-code');
+    expect(again.status).toBe(200);
+    expect(welcome).toHaveLength(1);
+  });
+
+  it('welcome failure does not fail Google registration', async () => {
+    const mailService = {
+      async sendWelcomeEmail() {
+        return { failed: true };
+      },
+    };
+    const { app } = testApp(googleProfile, undefined, mailService);
+    const res = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.user.emailVerified).toBe(true);
   });
 });
