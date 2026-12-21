@@ -15,18 +15,18 @@ the Brevo HTTP call mocked.
 
 `createMailService({ fetchImpl, env, logger })` — all injectable for
 tests; production defaults are the global `fetch`, `process.env`, and
-`console`. It returns three methods, each taking `{ to, name, token }`
+`console`. It returns four methods (incl. `sendWelcomeEmail({ to, name })`), each taking `{ to, name, token }`
 (`name` optional) and building the action link itself:
 
 | Method                   | Link                                                        | Validity stated in the email |
 | ------------------------ | ----------------------------------------------------------- | ---------------------------- |
-| `sendVerificationEmail`  | `{FRONTEND_URL}/verify-email?token=…`                       | 24 h, single use             |
+| `sendVerificationEmail`  | `{BACKEND_URL}/api/auth/verify-email?token=…`               | 24 h, single use             |
 | `sendPasswordResetEmail` | `{FRONTEND_URL}/reset-password?token=…`                     | 1 h, single use              |
 | `sendSupportInviteEmail` | `{ADMIN_URL or FRONTEND_URL}/support/accept-invite?token=…` | 48 h, single use             |
 
 The raw token exists only in the email link; the database stores its
 SHA-256 hash (see `docs/database-schema.md`). Sender name is `Atrio`.
-Every message has a plain-text and an HTML body saying what happened,
+Every message uses the branded Atrio template (logo mark + ATRIO wordmark, CTA button, Team Atrio signature; user name HTML-escaped) with plain-text and HTML bodies saying what happened,
 how long the link lasts, and to ignore the email if it was unexpected.
 
 ## Outcomes: skipped / sent / failed
@@ -55,7 +55,8 @@ service and reported only as `{ failed: true }` plus a log line.
 | `BREVO_API_KEY`      | Provider API key. Absent ⇒ all mail skips (dev mode)                                                        |
 | `BREVO_SENDER_EMAIL` | From address; falls back to `EMAIL_FROM`                                                                    |
 | `EMAIL_FROM`         | Fallback from address                                                                                       |
-| `FRONTEND_URL`       | Merchant app base for verification/reset links (default `http://localhost:5173`; trailing slash is trimmed) |
+| `FRONTEND_URL`       | Merchant app base for reset/welcome links (default `http://localhost:5173`; trailing slash is trimmed)      |
+| `BACKEND_URL`        | Public backend base for verification links; falls back to `GOOGLE_REDIRECT_URI` origin, then `FRONTEND_URL` |
 | `ADMIN_URL`          | Admin app base for invite links; falls back to `FRONTEND_URL`                                               |
 
 Unconfigured is a supported state, not an error: local development and

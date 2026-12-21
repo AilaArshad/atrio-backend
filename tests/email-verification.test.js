@@ -126,4 +126,25 @@ describe('Email verification (RA-01, S1-13)', () => {
     expect(res.status).toBe(201);
     expect(repo.users.get(valid.email)).toBeTruthy();
   });
+
+  it('browser click redirects to login?verified=1, bad token ?verified=0, API keeps JSON', async () => {
+    process.env.FRONTEND_URL = 'https://app.example.com';
+    const { app, sent } = testApp();
+    await request(app).post('/api/auth/register').send(valid);
+    const browser = await request(app)
+      .get(`/api/auth/verify-email?token=${sent[0].token}`)
+      .set('Accept', 'text/html');
+    expect(browser.status).toBe(302);
+    expect(browser.headers.location).toBe('https://app.example.com/login?verified=1');
+    const bad = await request(app)
+      .get('/api/auth/verify-email?token=nope')
+      .set('Accept', 'text/html');
+    expect(bad.status).toBe(302);
+    expect(bad.headers.location).toBe('https://app.example.com/login?verified=0');
+    const api = await request(app)
+      .get('/api/auth/verify-email?token=nope')
+      .set('Accept', 'application/json');
+    expect(api.status).toBe(400);
+    expect(api.body.error.code).toBe('INVALID_VERIFICATION_TOKEN');
+  });
 });

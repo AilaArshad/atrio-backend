@@ -66,9 +66,13 @@ describe('Mail service interface (S1-7)', () => {
     expect(body.sender).toEqual({ name: 'Atrio', email: 'no-reply@example.com' });
     expect(body.to).toEqual([{ email: 'a@example.com', name: 'A' }]);
     expect(body.subject).toMatch(/verify/i);
-    // Trailing slash on FRONTEND_URL must not double up in the link.
-    expect(body.textContent).toContain('https://app.example.com/verify-email?token=tok-verify');
-    expect(body.htmlContent).toContain('https://app.example.com/verify-email?token=tok-verify');
+    // No BACKEND_URL/GOOGLE_REDIRECT_URI configured: falls back to FRONTEND_URL host; trailing slash must not double up.
+    expect(body.textContent).toContain(
+      'https://app.example.com/api/auth/verify-email?token=tok-verify',
+    );
+    expect(body.htmlContent).toContain(
+      'https://app.example.com/api/auth/verify-email?token=tok-verify',
+    );
   });
 
   it('builds reset and invite links on the right base URL', async () => {
@@ -145,5 +149,53 @@ describe('Mail service interface (S1-7)', () => {
     const mail = createMailService({ fetchImpl: throwingFetch(), env: CONFIGURED, logger });
     await expect(mail[method](args)).resolves.toEqual({ failed: true });
     expect(logger.error).toHaveBeenCalledOnce();
+  });
+
+  it('verification link uses BACKEND_URL, else GOOGLE_REDIRECT_URI origin', async () => {
+    const fetchImpl = okFetch();
+    const mail = createMailService({
+      fetchImpl,
+      env: { ...CONFIGURED, BACKEND_URL: 'https://api.example.com/' },
+      logger: fakeLogger(),
+    });
+    await mail.sendVerificationEmail({ to: 'a@example.com', name: 'A', token: 'tok' });
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body).textContent).toContain(
+      'https://api.example.com/api/auth/verify-email?token=tok',
+    );
+    const fetch2 = okFetch();
+    const mail2 = createMailService({
+      fetchImpl: fetch2,
+      env: {
+        ...CONFIGURED,
+        GOOGLE_REDIRECT_URI: 'https://api2.example.com/api/auth/google/callback',
+      },
+      logger: fakeLogger(),
+    });
+    await mail2.sendVerificationEmail({ to: 'a@example.com', name: 'A', token: 'tok' });
+    expect(JSON.parse(fetch2.mock.calls[0][1].body).textContent).toContain(
+      'https://api2.example.com/api/auth/verify-email?token=tok',
+    );
+  });
+
+  it('all templates are branded, signed, and escape the name', async () => {
+    const fetchImpl = okFetch();
+    const mail = createMailService({ fetchImpl, env: CONFIGURED, logger: fakeLogger() });
+    const evil = '<script>alert(1)</script>';
+    await mail.sendVerificationEmail({ to: 'a@example.com', name: evil, token: 't' });
+    await mail.sendPasswordResetEmail({ to: 'a@example.com', name: evil, token: 't' });
+    await mail.sendSupportInviteEmail({ to: 'a@example.com', name: evil, token: 't' });
+    await mail.sendWelcomeEmail({ to: 'a@example.com', name: evil });
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    for (const call of fetchImpl.mock.calls) {
+      const body = JSON.parse(call[1].body);
+      expect(body.htmlContent).toContain('ATRIO');
+      expect(body.htmlContent).toContain('#9E2A2B');
+      expect(body.htmlContent).toContain('Team Atrio');
+      expect(body.htmlContent).toContain('AI E-Commerce Store Builder');
+      expect(body.htmlContent).not.toContain('<script>alert(1)</script>');
+      expect(body.htmlContent).toContain('&lt;script&gt;');
+      expect(body.textContent).toContain('Team Atrio');
+      expect(body.textContent).toContain('Warm regards');
+    }
   });
 });
