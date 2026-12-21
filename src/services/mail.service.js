@@ -50,16 +50,8 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
     return (env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
   }
 
-  // Branded, email-safe template: table layout + inline CSS only (no
-  // external assets). The logo mark is inline SVG (Atrio brand colour
-  // #9E2A2B); some clients (Gmail) strip SVG, so the ATRIO wordmark text
-  // next to it must - and does - stand alone.
-  const LOGO_SVG =
-    '<svg width="29" height="24" viewBox="0 0 29 24" fill="none" ' +
-    'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Atrio logo">' +
-    '<path d="M11.0957 1.91304C11.6 1.03044 12.3565 0.652174 13.3652 0.652174H16.5174C17.5261 0.652174 18.0304 1.53478 17.5261 2.41739L6.93478 21.7087C6.43044 22.5913 5.67391 22.9696 4.66522 22.9696H1.51304C0.504349 22.9696 7.15256e-07 22.087 0.504349 21.2043L11.0957 1.91304Z" fill="#9E2A2B"/>' +
-    '<path d="M17.1478 6.57826C17.6522 5.69565 18.6609 5.69565 19.1652 6.57826L27.2348 21.2043C27.7391 22.087 27.2348 22.9696 26.2261 22.9696H23.0739C22.0652 22.9696 21.3087 22.5913 20.8043 21.7087L15.6348 12.8826C15.1304 12 15.1304 10.8652 15.6348 9.98261L17.1478 6.57826Z" fill="#9E2A2B"/>' +
-    '<path d="M13.9957 13.387C14.6261 13.387 16.8957 16.5391 16.8957 18.5565C16.8957 20.1957 15.6348 21.2043 13.9957 21.2043C12.3565 21.2043 11.0957 20.1957 11.0957 18.5565C11.0957 16.5391 13.3652 13.387 13.9957 13.387Z" fill="#9E2A2B"/></svg>';
+  // Branded template; logo is exact Atrio PNG served at /assets/atrio-logo.png
+  // (Gmail strips inline SVG, so reference hosted PNG by absolute URL).
 
   function renderEmail({ name, heading, paragraphs, ctaLabel, ctaLink, expiryNote, ignoreNote }) {
     const greeting = name ? `Hi ${name},` : 'Hi,';
@@ -86,8 +78,8 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
     const htmlContent =
       `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4;padding:24px 0;font-family:Arial,Helvetica,sans-serif;">` +
       `<tr><td align="center"><table role="presentation" width="560" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;overflow:hidden;">` +
-      `<tr><td style="padding:24px 32px;border-bottom:3px solid #9E2A2B;">${LOGO_SVG}` +
-      `<span style="font-size:22px;font-weight:bold;letter-spacing:2px;color:#9E2A2B;vertical-align:middle;"> ATRIO</span></td></tr>` +
+      `<tr><td style="padding:24px 32px;border-bottom:3px solid #9E2A2B;">` +
+      `<img src="${backendBase()}/assets/atrio-logo.png" width="160" alt="Atrio" style="display:block;width:160px;height:auto;border:0;"></td></tr>` +
       `<tr><td style="padding:32px;">` +
       `<p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#333333;">${escapeHtml(greeting)}</p>` +
       `<h1 style="margin:0 0 16px;font-size:20px;color:#1a1a1a;">${escapeHtml(heading)}</h1>` +
