@@ -242,6 +242,7 @@ function createAdminService({
       .toLowerCase();
     const password = String(input.password || '');
     const totpCode = String(input.totpCode || '').trim();
+    const recoveryCode = String(input.recoveryCode || '').trim();
     const lock = attempts.check(email, meta.ip);
     if (lock.locked) throw lockedError(lock.retryAfterSeconds);
     const fail = () => {
@@ -277,6 +278,17 @@ function createAdminService({
       } catch (err) {
         logger.error('TOTP verification failed:', err.message);
         secondFactorOk = false;
+      }
+    } else if (recoveryCode) {
+      // Recovery codes issued at enrolment verify work for support too,
+      // single-use exactly as for Super Admin.
+      const hashes = Array.isArray(user.recoveryCodeHashes) ? user.recoveryCodeHashes : [];
+      const presentedHash = totpService.hashRecoveryCode(recoveryCode);
+      if (hashes.includes(presentedHash)) {
+        await userRepository.update(userId(user), {
+          recoveryCodeHashes: hashes.filter((hash) => hash !== presentedHash),
+        });
+        secondFactorOk = true;
       }
     }
     if (!secondFactorOk) {

@@ -705,15 +705,24 @@ function createAuthService({
     if (existing) {
       throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
     }
+    return issueSupportInvite(email, actor);
+  }
+
+  // Shared by create + resend: supersedes any pending invite for the
+  // email, stores only the token hash, emails the raw token once.
+  async function issueSupportInvite(email, actor) {
     const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(now().getTime() + SUPPORT_INVITE_TTL_MS);
-    await supportInvites.revokePendingForEmail(email, now());
-    await supportInvites.create({
+    const sentAt = now();
+    const expiresAt = new Date(sentAt.getTime() + SUPPORT_INVITE_TTL_MS);
+    await supportInvites.revokePendingForEmail(email, sentAt);
+    const created = await supportInvites.create({
       email,
       role: 'platform_support',
       tokenHash: hashToken(token),
       expiresAt,
       invitedBy: actor._id || actor.id || null,
+      createdAt: sentAt,
+      updatedAt: sentAt,
     });
     try {
       if (mail.sendSupportInviteEmail) {
@@ -723,16 +732,106 @@ function createAuthService({
       logger.error('Support invite email failed:', err.message);
     }
     return {
+      id: String(created._id || created.id),
       email,
       role: 'platform_support',
+      status: 'pending',
+      sentAt,
+      createdAt: sentAt,
       expiresAt,
       message: 'Support invite sent. The link is valid for 48 hours and can be used once.',
     };
   }
 
+  function assertSuperAdmin(actor) {
+    if (!actor || actor.role !== 'super_admin') {
+      throw new AppError(403, 'You do not have permission to do this', 'FORBIDDEN');
+    }
+  }
+
+  function publicInvite(invite) {
+    const sentAt = invite.createdAt || invite.sentAt || null;
+    return {
+      id: String(invite._id || invite.id),
+      email: invite.email,
+      role: invite.role || 'platform_support',
+      status: 'pending',
+      sentAt,
+      createdAt: sentAt,
+      expiresAt: invite.expiresAt,
+      invitedBy: invite.invitedBy ? String(invite.invitedBy) : null,
+    };
+  }
+
+  // Pending invitations for the Super Admin invite screen: unused,
+  // unrevoked, unexpired only. Token hashes are never exposed.
+  async function listPendingSupportInvites(actor = {}) {
+    assertSuperAdmin(actor);
+    const invites = await supportInvites.listPending(now());
+    return { invites: invites.map(publicInvite) };
+  }
+
+  async function findInviteOr404(id) {
+    const invite = id ? await supportInvites.findById(id) : null;
+    if (!invite) {
+      throw new AppError(404, 'Invitation not found', 'INVITE_NOT_FOUND');
+    }
+    return invite;
+  }
+
+  // Resend: issues a brand-new token with a fresh 48h expiry and
+  // supersedes the old invite, so the previous link stops working.
+  // An expired-but-unused invite may be resent; used/revoked may not.
+  async function resendSupportInvite(id, actor = {}) {
+    assertSuperAdmin(actor);
+    const invite = await findInviteOr404(id);
+    if (invite.usedAt) {
+      throw new AppError(409, 'This invitation has already been used', 'INVITE_ALREADY_USED');
+    }
+    if (invite.revokedAt) {
+      throw new AppError(409, 'This invitation has been revoked', 'INVITE_REVOKED');
+    }
+    const existing = await userRepository.findByEmail(invite.email);
+    if (existing) {
+      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+    }
+    return issueSupportInvite(invite.email, actor);
+  }
+
+  // Revoke: the pending link can no longer be accepted. Used or
+  // already-revoked invites are refused with distinct codes.
+  async function revokeSupportInvite(id, actor = {}) {
+    assertSuperAdmin(actor);
+    const invite = await findInviteOr404(id);
+    if (invite.usedAt) {
+      throw new AppError(409, 'This invitation has already been used', 'INVITE_ALREADY_USED');
+    }
+    if (invite.revokedAt) {
+      throw new AppError(409, 'This invitation has already been revoked', 'INVITE_REVOKED');
+    }
+    const revokedAt = now();
+    const revoked = await supportInvites.revokeById(invite._id || invite.id, revokedAt);
+    if (!revoked) {
+      // Lost a race with accept/revoke; report the current state.
+      const current = await supportInvites.findById(invite._id || invite.id);
+      if (current && current.usedAt) {
+        throw new AppError(409, 'This invitation has already been used', 'INVITE_ALREADY_USED');
+      }
+      throw new AppError(409, 'This invitation has already been revoked', 'INVITE_REVOKED');
+    }
+    return {
+      id: String(revoked._id || revoked.id),
+      email: revoked.email,
+      role: revoked.role || 'platform_support',
+      status: 'revoked',
+      revokedAt,
+      message: 'Invitation revoked. The invite link can no longer be used.',
+    };
+  }
+
   // S1-44..S1-47: the invitee sets their own password (same rules as
-  // registration). Unknown, expired and reused tokens get one generic
-  // refusal; a rejected password does not consume the token. The account
+  // registration). Unknown, expired, revoked and reused tokens get
+  // distinct error codes; a rejected password does not consume it. The account
   // is created emailVerified (the invite proved mailbox control) and must
   // enrol TOTP 2FA before any full sign-in, so accept returns only a
   // short-lived enrolment token, never a session.
@@ -748,15 +847,31 @@ function createAuthService({
     // Password-rule rejections above are not counted / do not consume it.
     const throttleKey = 'support-accept-invite-token';
     assertNotThrottled(throttleKey, meta.ip);
-    const invalid = () => {
+    const refuse = (message, code) => {
       recordThrottledFailure(throttleKey, meta.ip);
-      return new AppError(400, 'Invite link is invalid or has expired', 'INVALID_INVITE_TOKEN');
+      return new AppError(400, message, code);
+    };
+    const invalid = () => refuse('Invite link is invalid', 'INVALID_INVITE_TOKEN');
+    // Distinct codes so the frontend can show separate expired /
+    // revoked / already-used screens (RA-09).
+    const stateError = (invite) => {
+      if (invite.usedAt) {
+        return refuse('This invitation has already been used', 'INVITE_ALREADY_USED');
+      }
+      if (invite.revokedAt) {
+        return refuse('This invitation has been revoked', 'INVITE_REVOKED');
+      }
+      if (new Date(invite.expiresAt).getTime() <= now().getTime()) {
+        return refuse('This invitation has expired', 'INVITE_EXPIRED');
+      }
+      return null;
     };
     const token = String(input.token || '');
     if (!token) throw invalid();
     const invite = await supportInvites.findByTokenHash(hashToken(token));
-    if (!invite || invite.usedAt || invite.revokedAt) throw invalid();
-    if (new Date(invite.expiresAt).getTime() <= now().getTime()) throw invalid();
+    if (!invite) throw invalid();
+    const inviteStateError = stateError(invite);
+    if (inviteStateError) throw inviteStateError;
     const existing = await userRepository.findByEmail(invite.email);
     if (existing) {
       throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
@@ -764,7 +879,10 @@ function createAuthService({
     // Atomic single-use claim: a concurrent accept with the same token
     // loses here and gets the generic refusal.
     const claimed = await supportInvites.claim(invite._id || invite.id, now());
-    if (!claimed) throw invalid();
+    if (!claimed) {
+      const current = await supportInvites.findByTokenHash(hashToken(token));
+      throw (current && stateError(current)) || invalid();
+    }
     attempts.recordSuccess(throttleKey, meta.ip);
     const user = await userRepository.create({
       name,
@@ -800,6 +918,9 @@ function createAuthService({
     forgotPassword,
     resetPassword,
     createSupportInvite,
+    listPendingSupportInvites,
+    resendSupportInvite,
+    revokeSupportInvite,
     acceptSupportInvite,
     // Shared with the admin service (S1-56) so admin sessions use exactly
     // the same session/refresh machinery as merchant sessions.

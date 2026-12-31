@@ -27,13 +27,12 @@ function createAdminRoutes({ authService, adminService, userRepository, loginAtt
   router.post('/auth/2fa/verify', requireEnrolmentAuth, controller.verifyTotp);
   router.post('/auth/2fa/confirm', requireEnrolmentAuth, controller.verifyTotp);
   // Support invites (S1-44): Super Admin only, 2FA-verified session.
-  router.post(
-    '/support/invites',
-    requireAuth,
-    requireRole('super_admin'),
-    requireTwoFactorVerified,
-    controller.createSupportInvite,
-  );
+  const superAdminOnly = [requireAuth, requireRole('super_admin'), requireTwoFactorVerified];
+  router.post('/support/invites', ...superAdminOnly, controller.createSupportInvite);
+  router.get('/support/invites', ...superAdminOnly, controller.listPendingSupportInvites);
+  router.post('/support/invites/:id/resend', ...superAdminOnly, controller.resendSupportInvite);
+  router.delete('/support/invites/:id', ...superAdminOnly, controller.revokeSupportInvite);
+  router.post('/support/invites/:id/revoke', ...superAdminOnly, controller.revokeSupportInvite);
   // Role matrix (S1-50/S1-51): status support+admin read-only; suspend/plan
   // super_admin only (501 stubs until AD epic). All require 2FA session.
   router.get(
