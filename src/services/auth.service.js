@@ -690,7 +690,8 @@ function createAuthService({
     // New Google registration is already email-verified by Google, so the
     // welcome email fires here (once, at creation). Failure is non-fatal.
     await sendWelcomeEmailWithRetry(user);
-    return issueGoogleExchangeCode(user);
+    // RA-03: a new registration goes to the login page, so no session is issued.
+    return { registered: true };
   }
 
   // RA-06 (S1-31): always the same generic response, whether or not an

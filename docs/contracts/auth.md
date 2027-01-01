@@ -243,9 +243,13 @@ the code for tokens at Google's token endpoint and fetches the profile
 (`sub`, `email`, `email_verified`, `name`) from Google's userinfo endpoint.
 Mode and terms acceptance are read from the signed `state` issued by
 `GET /api/auth/google` (a callback with no state is treated as registration,
-as before modes existed); `?termsAccepted=true` on the callback is also
-accepted as an override in registration mode. There is no `mode` override
-on the callback.
+as before modes existed). Terms and mode are read only from the signed state;
+query parameters on the callback cannot override them.
+
+A **new** registration creates the account and redirects (302) to
+`<FRONTEND_URL>/login?registered=google` with no exchange code (RA-03: the
+merchant is taken to the login page). Sign-in of an existing or newly linked
+account redirects with the one-time code described below.
 
 Linking rules (D-09), both modes:
 

@@ -129,8 +129,12 @@ function createAuthController(authService, adminService) {
   // POST /google/exchange below. There is deliberately no JSON/API-client
   // variant of this endpoint: API clients follow the same redirect and
   // exchange the code (see docs/contracts/auth.md).
+  function frontendBase() {
+    return (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+  }
+
   function googleCallbackRedirect(params) {
-    const base = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+    const base = frontendBase();
     const query = new URLSearchParams(params).toString();
     return `${base}/auth/google/callback?${query}`;
   }
@@ -144,12 +148,15 @@ function createAuthController(authService, adminService) {
       if (req.query.error) {
         return res.redirect(googleCallbackRedirect({ error: 'GOOGLE_AUTH_FAILED' }));
       }
-      const { exchangeCode } = await authService.googleCallback({
+      // Terms acceptance is read only from the signed state, never the query.
+      const result = await authService.googleCallback({
         code: req.query.code,
         state: req.query.state,
-        termsAccepted: parseTermsAccepted(req.query.termsAccepted),
       });
-      return res.redirect(googleCallbackRedirect({ code: exchangeCode }));
+      if (result.registered) {
+        return res.redirect(`${frontendBase()}/login?registered=google`);
+      }
+      return res.redirect(googleCallbackRedirect({ code: result.exchangeCode }));
     } catch (err) {
       // Only our own stable error codes go in the URL; anything unexpected
       // collapses to GOOGLE_AUTH_FAILED so no message/detail leaks onwards.
