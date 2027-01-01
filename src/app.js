@@ -16,6 +16,7 @@ const {
   createMongooseSupportInviteRepository,
 } = require('./repositories/supportInvite.repository');
 const errorHandler = require('./middleware/errorHandler');
+const AppError = require('./utils/AppError');
 
 function createApp({
   authService,
@@ -26,6 +27,9 @@ function createApp({
   supportInviteRepository,
 } = {}) {
   const app = express();
+  // Railway terminates TLS at one proxy hop; without this req.ip is the
+  // proxy for every client, so lockout/rate-limit keys collide globally.
+  app.set('trust proxy', 1);
   app.use(helmet());
   const allowedOrigins = [
     process.env.FRONTEND_URL,
@@ -38,7 +42,8 @@ function createApp({
       origin(origin, callback) {
         // Non-browser clients (tests, curl) have no Origin header.
         if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
-        return callback(new Error('Origin not allowed by CORS'));
+        // Clean 403 JSON refusal instead of an unhandled 500.
+        return callback(new AppError(403, 'Origin not allowed by CORS', 'CORS_ORIGIN_DENIED'));
       },
       credentials: true,
     }),
@@ -102,6 +107,10 @@ function createApp({
   // Verified-email gate placeholder (S1-14..S1-17): publish/AI-quota routes
   // in later sprints mount the same requireVerifiedEmail guard.
   app.use('/api/merchant', createMerchantRoutes({ userRepository: repository }));
+  // Unknown routes return the standard JSON error shape, not Express HTML.
+  app.use((req, res) => {
+    res.status(404).json({ error: { message: 'Route not found', code: 'NOT_FOUND' } });
+  });
   app.use(errorHandler);
   return app;
 }
