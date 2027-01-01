@@ -327,6 +327,12 @@ function createAuthService({
     };
   }
 
+  let dummyHashPromise = null;
+  function dummyHash() {
+    dummyHashPromise = dummyHashPromise || Promise.resolve(hash(crypto.randomUUID()));
+    return dummyHashPromise;
+  }
+
   async function login(input = {}, meta = {}) {
     const email = normalizeEmail(input.email);
     const password = String(input.password || '');
@@ -342,8 +348,11 @@ function createAuthService({
     // Google-only accounts have no password hash and cannot password-login;
     // that generic refusal counts as a failure, exactly like an unknown
     // email or a wrong password.
-    const ok =
-      user && password && user.passwordHash ? await compare(password, user.passwordHash) : false;
+    // Compare against a dummy hash when there is no password to check, so the
+    // response time does not reveal whether the email is registered.
+    const knownHash = user && user.passwordHash;
+    const matches = password ? await compare(password, knownHash || (await dummyHash())) : false;
+    const ok = Boolean(knownHash) && matches;
     if (!ok) {
       const after = attempts.recordFailure(email, meta.ip);
       // The failure that reaches the threshold starts the lockout and is

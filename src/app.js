@@ -19,7 +19,17 @@ const {
   createMongooseGoogleExchangeCodeRepository,
 } = require('./repositories/googleExchangeCode.repository');
 const errorHandler = require('./middleware/errorHandler');
+const { createPersistentAttemptStore } = require('./repositories/loginAttempt.store');
 const AppError = require('./utils/AppError');
+
+// Behind one proxy (production) the client address is the last X-Forwarded-For
+// entry. When the server is reached directly (local development) that header is
+// attacker-controlled and must be ignored. TRUST_PROXY overrides the default.
+function trustProxySetting(env = process.env) {
+  if (env.TRUST_PROXY !== undefined && env.TRUST_PROXY !== '')
+    return Number(env.TRUST_PROXY) || false;
+  return env.NODE_ENV === 'development' ? false : 1;
+}
 
 function createApp({
   authService,
@@ -33,7 +43,7 @@ function createApp({
   const app = express();
   // Railway terminates TLS at one proxy hop; without this req.ip is the
   // proxy for every client, so lockout/rate-limit keys collide globally.
-  app.set('trust proxy', 1);
+  app.set('trust proxy', trustProxySetting());
   app.use(helmet());
   const allowedOrigins = [
     process.env.FRONTEND_URL,
@@ -75,8 +85,12 @@ function createApp({
     sessionRepository ||
     (authService && authService.sessionRepository) ||
     createMongooseSessionRepository();
-  const attempts =
-    loginAttempts || (authService && authService.loginAttempts) || createLoginAttemptService();
+  let attempts = loginAttempts || (authService && authService.loginAttempts);
+  if (!attempts) {
+    const store = process.env.NODE_ENV === 'test' ? new Map() : createPersistentAttemptStore();
+    app.locals.attemptStore = store;
+    attempts = createLoginAttemptService({ store });
+  }
   const service =
     authService ||
     createAuthService({
