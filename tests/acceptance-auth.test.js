@@ -1,4 +1,5 @@
 const request = require('supertest');
+const { URL } = require('url');
 const { createApp } = require('../src/app');
 const { createAuthService } = require('../src/services/auth.service');
 const { createGoogleService } = require('../src/services/google.service');
@@ -11,6 +12,7 @@ const { createGoogleService } = require('../src/services/google.service');
 
 process.env.JWT_ACCESS_SECRET = 'test-access-secret';
 process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
+process.env.FRONTEND_URL = 'https://app.example.com';
 
 const PASSWORD = 'correct-horse-42';
 const NEW_PASSWORD = 'new-correct-horse-99';
@@ -115,14 +117,34 @@ const registerBody = {
   termsAccepted: true,
 };
 
+// Callback contract (RA-03 secure redirect): 302 to the frontend with a
+// one-time ?code= (exchanged for tokens) or ?error=<code>; never JSON/tokens.
+async function googleSignIn(app, callbackUrl) {
+  const callback = await request(app).get(callbackUrl);
+  expect(callback.status).toBe(302);
+  const url = new URL(callback.headers.location);
+  expect(url.origin + url.pathname).toBe('https://app.example.com/auth/google/callback');
+  expect(callback.headers.location).not.toMatch(/accessToken|refreshToken/);
+  const code = url.searchParams.get('code');
+  expect(code).toBeTruthy();
+  return request(app).post('/api/auth/google/exchange').send({ code });
+}
+
+function expectCallbackError(res, code) {
+  expect(res.status).toBe(302);
+  const url = new URL(res.headers.location);
+  expect(url.origin + url.pathname).toBe('https://app.example.com/auth/google/callback');
+  expect(url.searchParams.get('error')).toBe(code);
+  expect(url.searchParams.get('code')).toBeNull();
+  expect(res.body.accessToken).toBeUndefined();
+}
+
 describe('Google linking acceptance (RA-03, S1-21)', () => {
   it('refuses a different Google account for an already-linked email, link unchanged', async () => {
     const { app, repo } = testSetup();
     seedUser(repo, { googleId: 'google-sub-other', authProvider: 'local+google' });
     const res = await request(app).get('/api/auth/google/callback?code=auth-code');
-    expect(res.status).toBe(409);
-    expect(res.body.error.code).toBe('GOOGLE_ACCOUNT_CONFLICT');
-    expect(res.body.accessToken).toBeUndefined();
+    expectCallbackError(res, 'GOOGLE_ACCOUNT_CONFLICT');
     expect(repo.users.get('merchant@example.com').googleId).toBe('google-sub-other');
     expect(repo.users.size).toBe(1);
   });
@@ -132,9 +154,7 @@ describe('Google linking acceptance (RA-03, S1-21)', () => {
       const { app, repo } = testSetup();
       seedUser(repo, { role });
       const res = await request(app).get('/api/auth/google/callback?code=auth-code');
-      expect(res.status).toBe(403);
-      expect(res.body.error.code).toBe('ADMIN_LOGIN_REQUIRED');
-      expect(res.body.accessToken).toBeUndefined();
+      expectCallbackError(res, 'ADMIN_LOGIN_REQUIRED');
       expect(repo.users.get('merchant@example.com').googleId).toBeUndefined();
     }
   });
@@ -142,7 +162,7 @@ describe('Google linking acceptance (RA-03, S1-21)', () => {
   it('a linked account keeps password login as well as Google login, password untouched', async () => {
     const { app, repo } = testSetup();
     seedUser(repo);
-    const linked = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const linked = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(linked.status).toBe(200);
     expect(linked.body.user.authProvider).toBe('local+google');
     expect(repo.users.get('merchant@example.com').passwordHash).toBe(`hash:${PASSWORD}`);
@@ -153,7 +173,7 @@ describe('Google linking acceptance (RA-03, S1-21)', () => {
     expect(passwordLogin.status).toBe(200);
     expect(passwordLogin.body.user.id).toBe(linked.body.user.id);
 
-    const googleAgain = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const googleAgain = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(googleAgain.status).toBe(200);
     expect(googleAgain.body.user.id).toBe(linked.body.user.id);
     expect(repo.users.size).toBe(1);
@@ -161,12 +181,13 @@ describe('Google linking acceptance (RA-03, S1-21)', () => {
 
   it('a returning Google account is matched by googleId even if its Google email changed', async () => {
     const { app, repo, profile } = testSetup();
-    const created = await request(app).get(
+    const created = await googleSignIn(
+      app,
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
     expect(created.status).toBe(200);
     profile.email = 'renamed@example.com';
-    const returning = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const returning = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(returning.status).toBe(200);
     expect(returning.body.user.id).toBe(created.body.user.id);
     expect(returning.body.user.email).toBe('merchant@example.com');
@@ -177,14 +198,12 @@ describe('Google linking acceptance (RA-03, S1-21)', () => {
   it('missing code and forged state are refused without creating an account', async () => {
     const { app, repo } = testSetup();
     const noCode = await request(app).get('/api/auth/google/callback?termsAccepted=true');
-    expect(noCode.status).toBe(400);
-    expect(noCode.body.error.code).toBe('VALIDATION_ERROR');
+    expectCallbackError(noCode, 'VALIDATION_ERROR');
 
     const forged = await request(app).get(
       '/api/auth/google/callback?code=auth-code&state=forged.invalid',
     );
-    expect(forged.status).toBe(400);
-    expect(forged.body.error.code).toBe('INVALID_OAUTH_STATE');
+    expectCallbackError(forged, 'INVALID_OAUTH_STATE');
     expect(repo.users.size).toBe(0);
   });
 });
@@ -321,7 +340,7 @@ describe('Password reset acceptance (RA-06, S1-33)', () => {
     expect(stored.authProvider).toBe('local+google');
     expect(stored.emailVerified).toBe(true);
 
-    const google = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const google = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(google.status).toBe(200);
     const login = await request(app)
       .post('/api/auth/login')

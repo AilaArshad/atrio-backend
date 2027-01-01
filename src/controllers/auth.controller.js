@@ -122,16 +122,49 @@ function createAuthController(authService, adminService) {
     }
   }
 
-  async function googleCallback(req, res, next) {
+  // Secure redirect hand-off (RA-03): the Google callback is a browser
+  // navigation, so it ALWAYS redirects to the frontend callback page —
+  // success with a one-time exchange code, failure with the error code —
+  // and never returns tokens (or JSON) here. Tokens are minted only by
+  // POST /google/exchange below. There is deliberately no JSON/API-client
+  // variant of this endpoint: API clients follow the same redirect and
+  // exchange the code (see docs/contracts/auth.md).
+  function googleCallbackRedirect(params) {
+    const base = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+    const query = new URLSearchParams(params).toString();
+    return `${base}/auth/google/callback?${query}`;
+  }
+
+  async function googleCallback(req, res) {
+    // The redirect carries a credential (the exchange code): never cache it.
+    res.set('Cache-Control', 'no-store');
     try {
-      const result = await authService.googleCallback(
-        {
-          code: req.query.code,
-          state: req.query.state,
-          termsAccepted: parseTermsAccepted(req.query.termsAccepted),
-        },
-        requestMeta(req),
-      );
+      // Google itself refused (e.g. the merchant denied consent): it sends
+      // ?error=... instead of a code. Never reflect that value onwards.
+      if (req.query.error) {
+        return res.redirect(googleCallbackRedirect({ error: 'GOOGLE_AUTH_FAILED' }));
+      }
+      const { exchangeCode } = await authService.googleCallback({
+        code: req.query.code,
+        state: req.query.state,
+        termsAccepted: parseTermsAccepted(req.query.termsAccepted),
+      });
+      return res.redirect(googleCallbackRedirect({ code: exchangeCode }));
+    } catch (err) {
+      // Only our own stable error codes go in the URL; anything unexpected
+      // collapses to GOOGLE_AUTH_FAILED so no message/detail leaks onwards.
+      const code =
+        err && typeof err.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(err.code)
+          ? err.code
+          : 'GOOGLE_AUTH_FAILED';
+      return res.redirect(googleCallbackRedirect({ error: code }));
+    }
+  }
+
+  async function googleExchange(req, res, next) {
+    try {
+      const result = await authService.exchangeGoogleCode(req.body || {}, requestMeta(req));
+      res.set('Cache-Control', 'no-store');
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -207,6 +240,7 @@ function createAuthController(authService, adminService) {
     resendVerification,
     google,
     googleCallback,
+    googleExchange,
     forgotPassword,
     resetPassword,
     acceptSupportInvite,
