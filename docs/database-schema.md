@@ -5,18 +5,19 @@ Mongoose models in `src/models/` and the queries in `src/repositories/`.
 `tests/database-schema.test.js` guards the index promises made here, so
 this document and the models cannot silently drift apart.
 
-Sprint 1 has exactly three collections. There is no store/product/order
+Sprint 1 has exactly four collections. There is no store/product/order
 collection yet; when commerce collections arrive, each merchant-owned
 document must carry the owning user's id (the tenant key) and follow
 `docs/tenant-isolation.md`.
 
-| Collection       | Model              | Purpose                                                 |
-| ---------------- | ------------------ | ------------------------------------------------------- |
-| `users`          | `User.js`          | Accounts: merchants, Super Admin, platform support      |
-| `sessions`       | `Session.js`       | One record per refresh token (rotating, family-grouped) |
-| `supportinvites` | `SupportInvite.js` | Single-use platform-support invites (48 h)              |
+| Collection            | Model                   | Purpose                                                 |
+| --------------------- | ----------------------- | ------------------------------------------------------- |
+| `users`               | `User.js`               | Accounts: merchants, Super Admin, platform support      |
+| `sessions`            | `Session.js`            | One record per refresh token (rotating, family-grouped) |
+| `supportinvites`      | `SupportInvite.js`      | Single-use platform-support invites (48 h)              |
+| `googleexchangecodes` | `GoogleExchangeCode.js` | One-time Google sign-in exchange codes (5 min)          |
 
-All three use Mongoose `timestamps` (`createdAt`, `updatedAt`).
+All four use Mongoose `timestamps` (`createdAt`, `updatedAt`).
 
 ## users
 
@@ -77,6 +78,20 @@ the account exists only after the invitee accepts with the token.
 | `revokedAt` | Date                                                  | Set when superseded by a newer invite                                                        |
 | `invitedBy` | ObjectId ref `User`                                   | Which Super Admin issued it                                                                  |
 
+## googleexchangecodes
+
+Issued by a successful Google callback for the secure redirect hand-off
+(RA-03, see `docs/contracts/auth.md`): the browser is redirected to the
+frontend with the raw code, and the frontend exchanges it once for tokens.
+No session exists until that exchange.
+
+| Field       | Type                                          | Notes                                                                |
+| ----------- | --------------------------------------------- | -------------------------------------------------------------------- |
+| `user`      | ObjectId ref `User`, required, indexed        | Merchant the code signs in once exchanged                            |
+| `codeHash`  | String, required, **unique**, `select: false` | SHA-256 hash only; the raw code exists only in the redirect URL      |
+| `expiresAt` | Date, required, **TTL index** (`expires: 0`)  | 5 minutes; MongoDB deletes the record at expiry (see TTL note below) |
+| `usedAt`    | Date                                          | Set by the atomic claim on exchange (single-use, replay-proof)       |
+
 ## Tokens and roles, in one place
 
 - **Access token**: short-lived JWT, not stored. Carries `sub` (user id),
@@ -88,6 +103,9 @@ the account exists only after the invitee accepts with the token.
 - **Email verification / password reset / support invite tokens**: opaque,
   stored only as SHA-256 hashes on `users` / `supportinvites`,
   single-use and expiring (24 h / 1 h / 48 h defaults).
+- **Google exchange code**: opaque, stored only as a SHA-256 hash in
+  `googleexchangecodes`, single-use, 5 minutes. It is the only credential
+  that ever appears in a redirect URL; access/refresh tokens never do.
 - **Enrolment token**: short-lived JWT accepted only by the TOTP
   enrolment endpoints; rejected everywhere else.
 - **Roles**: `merchant` (self-registered), `super_admin` (bootstrap
@@ -110,6 +128,7 @@ the account exists only after the invitee accepts with the token.
 | expiry cleanup scans                                              | `sessions.expiresAt`, `supportinvites.expiresAt`               |
 | `findByTokenHash` (invite accept)                                 | `supportinvites.tokenHash` unique                              |
 | `revokePendingForEmail`                                           | `supportinvites {email: 1, usedAt: 1, revokedAt: 1}`           |
+| `claimByCodeHash` (Google exchange)                               | `googleexchangecodes.codeHash` unique                          |
 
 By-id lookups use the default `_id` index. Partial token-hash indexes
 only contain accounts with a live token, so the common `null` state
@@ -137,7 +156,10 @@ data migration is needed: no field was added, renamed, or retyped.
 ### Why no TTL indexes
 
 `sessions.expiresAt` and `supportinvites.expiresAt` are plain indexes,
-not TTL. A TTL index would delete a rotated session record at expiry —
+not TTL. The one exception is `googleexchangecodes.expiresAt`: a dead
+5-minute exchange code has no audit/reuse-detection value (a replay just
+finds nothing and is refused), so it carries a TTL index and MongoDB
+deletes it at expiry. A TTL index would delete a rotated session record at expiry —
 and with it the evidence that a presented rotated token is reuse
 (theft). Revoked/used records are the audit trail. If cleanup is wanted
 later, delete records well past expiry (e.g. 30 days) in a scheduled

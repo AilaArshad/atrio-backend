@@ -15,6 +15,9 @@ const { createAdminService } = require('./services/admin.service');
 const {
   createMongooseSupportInviteRepository,
 } = require('./repositories/supportInvite.repository');
+const {
+  createMongooseGoogleExchangeCodeRepository,
+} = require('./repositories/googleExchangeCode.repository');
 const errorHandler = require('./middleware/errorHandler');
 const AppError = require('./utils/AppError');
 
@@ -25,6 +28,7 @@ function createApp({
   sessionRepository,
   loginAttempts,
   supportInviteRepository,
+  googleExchangeCodeRepository,
 } = {}) {
   const app = express();
   // Railway terminates TLS at one proxy hop; without this req.ip is the
@@ -80,6 +84,8 @@ function createApp({
       sessionRepository: sessions,
       loginAttempts: attempts,
       supportInviteRepository: supportInviteRepository || createMongooseSupportInviteRepository(),
+      googleExchangeCodeRepository:
+        googleExchangeCodeRepository || createMongooseGoogleExchangeCodeRepository(),
     });
   const admin =
     adminService ||

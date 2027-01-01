@@ -245,10 +245,11 @@ on the callback.
 Linking rules (D-09), both modes:
 
 - Google email must be verified by Google (`email_verified: true`).
-- Already-linked `googleId`: that merchant is signed in.
+- Already-linked `googleId`: that merchant is signed in (via the exchange
+  code below).
 - Same verified email as an existing VERIFIED account: the Google identity
   (`googleId`) is linked to that account (`authProvider: "local+google"`)
-  and the merchant is signed in.
+  and the merchant is signed in (via the exchange code below).
 - Same email as an existing UNVERIFIED account: never silently merged.
 - `super_admin` / `platform_support` accounts are always refused here
   (`403 ADMIN_LOGIN_REQUIRED`) — admin sign-in is the mandatory-TOTP admin
@@ -265,31 +266,78 @@ Login mode only (RA-05):
 - No account is ever created, even if terms were accepted.
 - An unlinked Google identity — no account with that email, or only an
   unverified account (which is left untouched: no link, no merge) — is
-  refused with `409 GOOGLE_NOT_LINKED` and a message directing the
-  merchant to register first (or verify the existing account and link
-  Google). `409` (conflict with the account's current unlinked state) is
-  used rather than `403` so clients can distinguish "register/link first"
-  from a permissions refusal such as `ADMIN_LOGIN_REQUIRED`.
+  refused with `GOOGLE_NOT_LINKED` (carried in the failure redirect below;
+  the frontend shows the register-first message). The distinct code lets
+  clients distinguish "register/link first" from a permissions refusal
+  such as `ADMIN_LOGIN_REQUIRED`.
 
-- `200 { user, accessToken, refreshToken, tokenType: "Bearer" }` — same
-  shape as password login, for new, linked, and returning Google accounts
-  in either mode. Like login, a successful Google sign-in creates a
-  server-side session; the refresh token is opaque, session-bound, and
-  rotates via `POST /api/auth/refresh`.
-  `user.authProvider` is `"local"`, `"google"`, or `"local+google"`.
-- `400 VALIDATION_ERROR` — missing `code`, or unknown `mode` at initiation.
-- `400 INVALID_OAUTH_STATE` — state with an invalid signature.
-- `400 TERMS_REQUIRED` — registration mode, new account, terms not accepted.
-- `403 GOOGLE_EMAIL_UNVERIFIED` — Google has not verified the email.
-- `403 ADMIN_LOGIN_REQUIRED` — admin/support account (either mode).
-- `409 GOOGLE_NOT_LINKED` — login mode, unlinked Google identity (no
+The callback is a browser navigation and **always answers with a `302`
+redirect to the frontend — never JSON and never tokens**. Access/refresh
+tokens must not appear in URLs (browser history, server/proxy logs,
+referrers), so success hands off a one-time exchange code instead:
+
+- Success: `302 {FRONTEND_URL}/auth/google/callback?code=<exchange-code>`
+  (`Cache-Control: no-store`). The code is 32 random bytes (base64url),
+  valid **5 minutes**, **single-use**, and only its SHA-256 hash is stored
+  server-side. No session or token exists until the code is exchanged, so
+  an abandoned redirect leaves nothing behind. The frontend callback page
+  must immediately `POST` the code to `/api/auth/google/exchange` (below),
+  exactly once (guard against double-invocation, e.g. React StrictMode
+  remounts — a second exchange is refused), then remove the code from the
+  address bar/history (e.g. `history.replaceState`) and navigate on.
+- Failure: `302 {FRONTEND_URL}/auth/google/callback?error=<code>` where
+  `<code>` is one of the stable error codes below; the frontend maps it to
+  a user-facing message (the backend message is not carried in the URL).
+  This includes Google-side refusal: when Google redirects back with
+  `?error=...` (e.g. consent denied) the callback answers
+  `?error=GOOGLE_AUTH_FAILED` and never reflects Google's value.
+- There is deliberately **no JSON/API-client variant** of the callback
+  (no `Accept`-based switch): non-browser clients follow the same redirect
+  and exchange the code like the frontend does. `FRONTEND_URL` is the
+  existing env var (default `http://localhost:5173`); a trailing slash is
+  tolerated.
+
+Error codes carried in `?error=`:
+
+- `VALIDATION_ERROR` — missing Google `code` (or unknown `mode` at
+  initiation, which still answers JSON `400` before any redirect).
+- `INVALID_OAUTH_STATE` — state with an invalid signature.
+- `TERMS_REQUIRED` — registration mode, new account, terms not accepted.
+- `GOOGLE_EMAIL_UNVERIFIED` — Google has not verified the email.
+- `ADMIN_LOGIN_REQUIRED` — admin/support account (either mode).
+- `GOOGLE_NOT_LINKED` — login mode, unlinked Google identity (no
   account, or only an unverified one); no account created, no link made.
-- `409 ACCOUNT_EMAIL_UNVERIFIED` — registration mode, unverified local
+  Frontend message: register first, then sign in with Google.
+- `ACCOUNT_EMAIL_UNVERIFIED` — registration mode, unverified local
   account with this email; no merge/link performed.
-- `409 GOOGLE_ACCOUNT_CONFLICT` — account already linked to a different
+- `GOOGLE_ACCOUNT_CONFLICT` — account already linked to a different
   Google account.
-- `500 GOOGLE_NOT_CONFIGURED`, `502 GOOGLE_AUTH_FAILED` — Google token/
-  profile request failed.
+- `GOOGLE_NOT_CONFIGURED`, `GOOGLE_AUTH_FAILED` — Google env vars missing,
+  Google token/profile request failed, or Google refused at consent.
+
+## POST /api/auth/google/exchange (RA-03 secure redirect)
+
+Request: `{ code }` — the one-time exchange code from the callback
+redirect above.
+
+- The code is claimed atomically: exactly one exchange can succeed, even
+  under concurrent calls. Replay, expiry (5 minutes), an unknown code and
+  a missing/empty code are indistinguishable:
+  `400 INVALID_GOOGLE_EXCHANGE_CODE` (message tells the merchant to sign
+  in with Google again). Repeated failed exchanges are throttled per IP
+  like other token endpoints (`429` when locked, S1-41).
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer" }`
+  (`Cache-Control: no-store`) — exactly the shape the callback used to
+  return as JSON, and the same as password login, for new, linked, and
+  returning Google accounts in either mode. The server-side session is
+  created at exchange time (its device/IP metadata comes from this
+  request); the refresh token is opaque, session-bound, and rotates via
+  `POST /api/auth/refresh`. `user.authProvider` is `"local"`, `"google"`,
+  or `"local+google"`.
+- The account is re-read at exchange time: if it no longer exists the
+  code is refused as `INVALID_GOOGLE_EXCHANGE_CODE`; if it has become an
+  admin/support account, `403 ADMIN_LOGIN_REQUIRED` (no Google path to an
+  admin session, at callback or exchange).
 
 ## POST /api/auth/forgot-password (RA-06, S1-31)
 

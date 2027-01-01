@@ -6,6 +6,7 @@ const { createGoogleService } = require('../src/services/google.service');
 
 process.env.JWT_ACCESS_SECRET = 'test-access-secret';
 process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
+process.env.FRONTEND_URL = 'https://app.example.com';
 
 function fakeRepository() {
   const users = new Map();
@@ -13,6 +14,9 @@ function fakeRepository() {
     users,
     async findByEmail(email) {
       return users.get(email) || null;
+    },
+    async findById(id) {
+      return [...users.values()].find((u) => String(u._id) === String(id)) || null;
     },
     async findByGoogleId(googleId) {
       return [...users.values()].find((u) => u.googleId === googleId) || null;
@@ -72,7 +76,7 @@ function testApp(profile = googleProfile, fetchOptions, mailService) {
     mailService,
     logger: { error: () => {}, warn: () => {} },
   });
-  return { app: createApp({ authService }), repo, calls };
+  return { app: createApp({ authService }), repo, calls, authService };
 }
 
 async function seedUser(repo, overrides = {}) {
@@ -87,6 +91,32 @@ async function seedUser(repo, overrides = {}) {
     termsVersion: '1.0',
     ...overrides,
   });
+}
+
+// The callback never returns JSON/tokens: it 302-redirects to the frontend
+// with a one-time exchange code (success) or an error code (failure). These
+// helpers follow that contract exactly as the frontend must.
+function callbackRedirect(res) {
+  expect(res.status).toBe(302);
+  const url = new URL(res.headers.location);
+  expect(url.origin + url.pathname).toBe('https://app.example.com/auth/google/callback');
+  // No token material ever appears in the redirect URL.
+  expect(res.headers.location).not.toMatch(/accessToken|refreshToken|tokenType/);
+  return url;
+}
+
+async function googleSignIn(app, callbackUrl) {
+  const callback = await request(app).get(callbackUrl);
+  const code = callbackRedirect(callback).searchParams.get('code');
+  expect(code).toBeTruthy();
+  return request(app).post('/api/auth/google/exchange').send({ code });
+}
+
+function expectCallbackError(res, code) {
+  const url = callbackRedirect(res);
+  expect(url.searchParams.get('error')).toBe(code);
+  expect(url.searchParams.get('code')).toBeNull();
+  expect(res.body.accessToken).toBeUndefined();
 }
 
 describe('GET /api/auth/google (RA-03, S1-19)', () => {
@@ -107,11 +137,11 @@ describe('GET /api/auth/google (RA-03, S1-19)', () => {
 });
 
 describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
-  it('creates a new merchant with terms accepted and returns login-shaped tokens', async () => {
+  it('creates a new merchant with terms accepted; exchange returns login-shaped tokens', async () => {
     const { app, repo, calls } = testApp();
     const start = await request(app).get('/api/auth/google?termsAccepted=true');
     const state = new URL(start.headers.location).searchParams.get('state');
-    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    const res = await googleSignIn(app, `/api/auth/google/callback?code=auth-code&state=${state}`);
     expect(res.status).toBe(200);
     expect(res.body.accessToken).toBeTruthy();
     expect(res.body.refreshToken).toBeTruthy();
@@ -132,15 +162,14 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
   it('refuses a new account without terms acceptance (TERMS_REQUIRED)', async () => {
     const { app, repo } = testApp();
     const res = await request(app).get('/api/auth/google/callback?code=auth-code');
-    expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('TERMS_REQUIRED');
+    expectCallbackError(res, 'TERMS_REQUIRED');
     expect(repo.users.size).toBe(0);
   });
 
   it('links Google to an existing verified account with the same email', async () => {
     const { app, repo } = testApp();
     await seedUser(repo, { emailVerified: true });
-    const res = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const res = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(res.status).toBe(200);
     expect(res.body.accessToken).toBeTruthy();
     expect(res.body.user.authProvider).toBe('local+google');
@@ -155,8 +184,7 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
     const res = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
-    expect(res.status).toBe(409);
-    expect(res.body.error.code).toBe('ACCOUNT_EMAIL_UNVERIFIED');
+    expectCallbackError(res, 'ACCOUNT_EMAIL_UNVERIFIED');
     const stored = repo.users.get('merchant@example.com');
     expect(stored.googleId).toBeUndefined();
     expect(stored.authProvider).toBe('local');
@@ -168,8 +196,7 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
     const res = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
-    expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('GOOGLE_EMAIL_UNVERIFIED');
+    expectCallbackError(res, 'GOOGLE_EMAIL_UNVERIFIED');
     expect(repo.users.size).toBe(0);
   });
 
@@ -178,8 +205,7 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
     const res = await request(app).get(
       '/api/auth/google/callback?code=bad-code&termsAccepted=true',
     );
-    expect(res.status).toBe(502);
-    expect(res.body.error.code).toBe('GOOGLE_AUTH_FAILED');
+    expectCallbackError(res, 'GOOGLE_AUTH_FAILED');
     expect(repo.users.size).toBe(0);
   });
 
@@ -188,8 +214,7 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
     const res = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
-    expect(res.status).toBe(502);
-    expect(res.body.error.code).toBe('GOOGLE_AUTH_FAILED');
+    expectCallbackError(res, 'GOOGLE_AUTH_FAILED');
   });
 
   it('signs in a returning Google account by googleId without terms again', async () => {
@@ -200,7 +225,7 @@ describe('GET /api/auth/google/callback (RA-03, S1-19/S1-20)', () => {
       authProvider: 'google',
       passwordHash: null,
     });
-    const res = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const res = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(res.status).toBe(200);
     expect(res.body.user.email).toBe('merchant@example.com');
     expect(repo.users.size).toBe(1);
@@ -239,7 +264,7 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
       authProvider: 'local+google',
     });
     const state = await loginState(app);
-    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    const res = await googleSignIn(app, `/api/auth/google/callback?code=auth-code&state=${state}`);
     expect(res.status).toBe(200);
     expect(res.body.user.email).toBe('merchant@example.com');
     expect(res.body.accessToken).toBeTruthy();
@@ -252,7 +277,7 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
     const { app, repo } = testApp();
     await seedUser(repo, { emailVerified: true });
     const state = await loginState(app);
-    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    const res = await googleSignIn(app, `/api/auth/google/callback?code=auth-code&state=${state}`);
     expect(res.status).toBe(200);
     expect(res.body.accessToken).toBeTruthy();
     expect(res.body.user.authProvider).toBe('local+google');
@@ -264,10 +289,9 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
     const { app, repo } = testApp();
     const state = await loginState(app, '&termsAccepted=true');
     const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
-    expect(res.status).toBe(409);
-    expect(res.body.error.code).toBe('GOOGLE_NOT_LINKED');
-    expect(res.body.error.message).toMatch(/register first/i);
-    expect(res.body.accessToken).toBeUndefined();
+    // Only the code crosses the redirect; the frontend maps it to the
+    // "register first" message (see docs/contracts/auth.md).
+    expectCallbackError(res, 'GOOGLE_NOT_LINKED');
     expect(repo.users.size).toBe(0);
   });
 
@@ -276,8 +300,7 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
     await seedUser(repo, { emailVerified: false });
     const state = await loginState(app, '&termsAccepted=true');
     const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
-    expect(res.status).toBe(409);
-    expect(res.body.error.code).toBe('GOOGLE_NOT_LINKED');
+    expectCallbackError(res, 'GOOGLE_NOT_LINKED');
     const stored = repo.users.get('merchant@example.com');
     expect(stored.googleId).toBeUndefined();
     expect(stored.authProvider).toBe('local');
@@ -296,9 +319,7 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
       });
       const state = await loginState(app);
       const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
-      expect(res.status).toBe(403);
-      expect(res.body.error.code).toBe('ADMIN_LOGIN_REQUIRED');
-      expect(res.body.accessToken).toBeUndefined();
+      expectCallbackError(res, 'ADMIN_LOGIN_REQUIRED');
     }
   });
 
@@ -307,7 +328,7 @@ describe('Google login mode (RA-05, S1-27/S1-28/S1-29)', () => {
     const start = await request(app).get('/api/auth/google?mode=register&termsAccepted=true');
     expect(start.status).toBe(302);
     const state = new URL(start.headers.location).searchParams.get('state');
-    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    const res = await googleSignIn(app, `/api/auth/google/callback?code=auth-code&state=${state}`);
     expect(res.status).toBe(200);
     expect(res.body.user.authProvider).toBe('google');
     expect(repo.users.size).toBe(1);
@@ -325,13 +346,14 @@ describe('Google registration welcome email', () => {
       },
     };
     const { app, repo } = testApp(googleProfile, undefined, mailService);
-    const res = await request(app).get(
+    const res = await googleSignIn(
+      app,
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
     expect(res.status).toBe(200);
     expect(welcome).toHaveLength(1);
     expect(welcome[0].to).toBe(repo.users.get('merchant@example.com')?.email || welcome[0].to);
-    const again = await request(app).get('/api/auth/google/callback?code=auth-code');
+    const again = await googleSignIn(app, '/api/auth/google/callback?code=auth-code');
     expect(again.status).toBe(200);
     expect(welcome).toHaveLength(1);
   });
@@ -343,10 +365,123 @@ describe('Google registration welcome email', () => {
       },
     };
     const { app } = testApp(googleProfile, undefined, mailService);
-    const res = await request(app).get(
+    const res = await googleSignIn(
+      app,
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
     expect(res.status).toBe(200);
     expect(res.body.user.emailVerified).toBe(true);
+  });
+});
+
+describe('Google secure redirect + exchange (RA-03)', () => {
+  it('redirects with a hashed-stored one-time code and creates no session until exchange', async () => {
+    const { app, authService } = testApp();
+    const callback = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    const url = callbackRedirect(callback);
+    expect(callback.headers['cache-control']).toBe('no-store');
+    const code = url.searchParams.get('code');
+    expect(code).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect([...url.searchParams.keys()]).toEqual(['code']);
+
+    // Only the SHA-256 hash is stored, expiring in ~5 minutes, unused.
+    const records = [...authService.googleExchangeCodeRepository.codes.values()];
+    expect(records).toHaveLength(1);
+    const crypto = require('crypto');
+    expect(records[0].codeHash).toBe(crypto.createHash('sha256').update(code).digest('hex'));
+    expect(records[0].codeHash).not.toBe(code);
+    expect(records[0].usedAt).toBeNull();
+    const ttlMs = new Date(records[0].expiresAt).getTime() - Date.now();
+    expect(ttlMs).toBeGreaterThan(4 * 60 * 1000);
+    expect(ttlMs).toBeLessThanOrEqual(5 * 60 * 1000);
+
+    // No session/tokens exist before the exchange.
+    expect(authService.sessionRepository.sessions.size).toBe(0);
+    const exchanged = await request(app).post('/api/auth/google/exchange').send({ code });
+    expect(exchanged.status).toBe(200);
+    expect(exchanged.headers['cache-control']).toBe('no-store');
+    expect(exchanged.body.user.email).toBe('merchant@example.com');
+    expect(exchanged.body.accessToken).toBeTruthy();
+    expect(exchanged.body.refreshToken).toBeTruthy();
+    expect(exchanged.body.tokenType).toBe('Bearer');
+    expect(authService.sessionRepository.sessions.size).toBe(1);
+    expect(records[0].usedAt).toBeTruthy();
+  });
+
+  it('a code can be exchanged exactly once; replay, unknown and missing codes refuse alike', async () => {
+    const { app } = testApp();
+    const callback = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    const code = callbackRedirect(callback).searchParams.get('code');
+    const first = await request(app).post('/api/auth/google/exchange').send({ code });
+    expect(first.status).toBe(200);
+
+    for (const body of [{ code }, { code: 'not-a-real-code' }, {}, { code: '' }]) {
+      const res = await request(app).post('/api/auth/google/exchange').send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_GOOGLE_EXCHANGE_CODE');
+      expect(res.body.accessToken).toBeUndefined();
+    }
+  });
+
+  it('concurrent exchanges of the same code mint exactly one session', async () => {
+    const { app, authService } = testApp();
+    const callback = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    const code = callbackRedirect(callback).searchParams.get('code');
+    const results = await Promise.all([
+      request(app).post('/api/auth/google/exchange').send({ code }),
+      request(app).post('/api/auth/google/exchange').send({ code }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    expect(authService.sessionRepository.sessions.size).toBe(1);
+  });
+
+  it('an expired code is refused and mints no session', async () => {
+    const { app, authService } = testApp();
+    const callback = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    const code = callbackRedirect(callback).searchParams.get('code');
+    const [record] = [...authService.googleExchangeCodeRepository.codes.values()];
+    record.expiresAt = new Date(Date.now() - 1000);
+    const res = await request(app).post('/api/auth/google/exchange').send({ code });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_GOOGLE_EXCHANGE_CODE');
+    expect(authService.sessionRepository.sessions.size).toBe(0);
+  });
+
+  it('Google-side refusal (?error=) redirects with GOOGLE_AUTH_FAILED, value not reflected', async () => {
+    const { app, repo } = testApp();
+    const res = await request(app).get('/api/auth/google/callback?error=access_denied');
+    expectCallbackError(res, 'GOOGLE_AUTH_FAILED');
+    expect(res.headers.location).not.toContain('access_denied');
+    expect(repo.users.size).toBe(0);
+  });
+
+  it('missing Google code redirects with VALIDATION_ERROR instead of JSON', async () => {
+    const { app } = testApp();
+    const res = await request(app).get('/api/auth/google/callback?termsAccepted=true');
+    expectCallbackError(res, 'VALIDATION_ERROR');
+  });
+
+  it('FRONTEND_URL trailing slash does not double up in the redirect', async () => {
+    const { app } = testApp();
+    process.env.FRONTEND_URL = 'https://app.example.com/';
+    try {
+      const res = await request(app).get(
+        '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+      );
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toMatch(
+        /^https:\/\/app\.example\.com\/auth\/google\/callback\?code=/,
+      );
+    } finally {
+      process.env.FRONTEND_URL = 'https://app.example.com';
+    }
   });
 });

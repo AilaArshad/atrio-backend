@@ -8,6 +8,9 @@ const { createAdminService } = require('../services/admin.service');
 const {
   createMongooseSupportInviteRepository,
 } = require('../repositories/supportInvite.repository');
+const {
+  createMongooseGoogleExchangeCodeRepository,
+} = require('../repositories/googleExchangeCode.repository');
 const { createLoginAttemptService } = require('../services/loginAttempt.service');
 const { createLoginRateLimit } = require('../middleware/rateLimit');
 
@@ -15,7 +18,7 @@ function createAuthRoutes(
   authService,
   userRepository,
   sessionRepository,
-  { loginAttempts, adminService, supportInviteRepository } = {},
+  { loginAttempts, adminService, supportInviteRepository, googleExchangeCodeRepository } = {},
 ) {
   // Prefer repositories explicitly passed in, then the ones an injected
   // auth service was built with (tests), then the Mongoose implementations
@@ -40,6 +43,8 @@ function createAuthRoutes(
       sessionRepository: sessions,
       loginAttempts: attempts,
       supportInviteRepository: supportInviteRepository || createMongooseSupportInviteRepository(),
+      googleExchangeCodeRepository:
+        googleExchangeCodeRepository || createMongooseGoogleExchangeCodeRepository(),
     });
   const admin =
     adminService ||
@@ -61,6 +66,7 @@ function createAuthRoutes(
   router.post('/resend-verification', controller.resendVerification);
   router.get('/google', controller.google);
   router.get('/google/callback', controller.googleCallback);
+  router.post('/google/exchange', controller.googleExchange);
   router.post('/forgot-password', controller.forgotPassword);
   router.post('/reset-password', controller.resetPassword);
   // Platform support (S1-44..S1-47): invite accept + mandatory TOTP

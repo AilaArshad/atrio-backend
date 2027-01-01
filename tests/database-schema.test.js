@@ -1,6 +1,7 @@
 const User = require('../src/models/User');
 const Session = require('../src/models/Session');
 const SupportInvite = require('../src/models/SupportInvite');
+const GoogleExchangeCode = require('../src/models/GoogleExchangeCode');
 
 // S1-4 schema audit guard: the indexes docs/database-schema.md promises
 // must actually be declared on the models, and no redundant duplicate
@@ -48,8 +49,18 @@ describe('Database schema indexes (S1-4)', () => {
     expect(expiry.options.expireAfterSeconds).toBeUndefined();
   });
 
+  it('google exchange codes: code hash unique, expiry is a TTL index', () => {
+    expect(findIndex(GoogleExchangeCode, { codeHash: 1 }).options.unique).toBe(true);
+    expect(findIndex(GoogleExchangeCode, { user: 1 })).toBeTruthy();
+    const expiry = findIndex(GoogleExchangeCode, { expiresAt: 1 });
+    expect(expiry).toBeTruthy();
+    // TTL (unlike sessions/invites): a dead 5-minute code has no audit or
+    // reuse-detection value, so MongoDB deletes it at expiry.
+    expect(expiry.options.expireAfterSeconds).toBe(0);
+  });
+
   it('no model declares the same index twice', () => {
-    for (const model of [User, Session, SupportInvite]) {
+    for (const model of [User, Session, SupportInvite, GoogleExchangeCode]) {
       const seen = indexMap(model).map((entry) => JSON.stringify(entry.keys));
       expect(new Set(seen).size).toBe(seen.length);
     }
@@ -68,6 +79,7 @@ describe('Database schema indexes (S1-4)', () => {
     }
     expect(Session.schema.path('refreshTokenHash').options.select).toBe(false);
     expect(SupportInvite.schema.path('tokenHash').options.select).toBe(false);
+    expect(GoogleExchangeCode.schema.path('codeHash').options.select).toBe(false);
   });
 
   it('roles are the closed Sprint 1 set with merchant as the only default', () => {

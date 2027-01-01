@@ -15,11 +15,15 @@ const {
 const {
   createInMemorySupportInviteRepository,
 } = require('../repositories/supportInvite.repository');
+const {
+  createInMemoryGoogleExchangeCodeRepository,
+} = require('../repositories/googleExchangeCode.repository');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CURRENT_TERMS_VERSION = process.env.TERMS_VERSION || '1.0';
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000; // 1 hour (RA-06)
 const SUPPORT_INVITE_TTL_MS = Number(process.env.SUPPORT_INVITE_TTL_HOURS || 48) * 60 * 60 * 1000; // 48 hours
+const GOOGLE_EXCHANGE_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes (RA-03 redirect)
 
 function normalizeEmail(email) {
   return String(email || '')
@@ -67,6 +71,7 @@ function createAuthService({
   googleService,
   loginAttempts,
   supportInviteRepository,
+  googleExchangeCodeRepository,
   logger = console,
   now = () => new Date(),
 }) {
@@ -107,6 +112,11 @@ function createAuthService({
   // the in-memory fallback keeps the service usable standalone, mirroring
   // the session repository pattern above.
   const supportInvites = supportInviteRepository || createInMemorySupportInviteRepository();
+  // Google exchange codes (RA-03 redirect). Routes inject the Mongoose
+  // repository; the in-memory fallback keeps the service usable standalone,
+  // mirroring the session/support-invite repository pattern above.
+  const googleExchangeCodes =
+    googleExchangeCodeRepository || createInMemoryGoogleExchangeCodeRepository();
 
   // Creates a server-side session and the refresh token bound to it. Only
   // the SHA-256 hash of the refresh token is stored (S1-34/S1-37, RA-07).
@@ -488,6 +498,59 @@ function createAuthService({
     });
   }
 
+  // Secure redirect hand-off (RA-03): a successful Google callback never
+  // returns tokens to the browser redirect. Instead it issues a one-time
+  // exchange code (32 random bytes; only its SHA-256 hash is stored, valid
+  // 5 minutes, single-use) that the controller puts in the frontend redirect
+  // URL. No session or token exists until the frontend exchanges the code,
+  // so an abandoned redirect leaves nothing behind and no access/refresh
+  // token ever appears in a URL (history, logs, referrers).
+  async function issueGoogleExchangeCode(user) {
+    const code = crypto.randomBytes(32).toString('base64url');
+    await googleExchangeCodes.create({
+      user: user._id || user.id,
+      codeHash: hashToken(code),
+      expiresAt: new Date(now().getTime() + GOOGLE_EXCHANGE_CODE_TTL_MS),
+      usedAt: null,
+    });
+    return { exchangeCode: code };
+  }
+
+  // POST /api/auth/google/exchange: claim the one-time code atomically
+  // (exactly one caller wins; replay/expired/unknown all get the same
+  // generic refusal) and only then mint the session, returning exactly the
+  // token/user shape the callback used to return as JSON. The account is
+  // re-read at exchange time, so a code issued for an account that has
+  // since been removed or promoted to admin/support cannot sign in.
+  // Guessing is throttled per IP like other token endpoints (S1-41).
+  async function exchangeGoogleCode(input = {}, meta = {}) {
+    const throttleKey = 'google-exchange-code';
+    assertNotThrottled(throttleKey, meta.ip);
+    const invalid = () => {
+      recordThrottledFailure(throttleKey, meta.ip);
+      return new AppError(
+        400,
+        'Google sign-in code is invalid or has expired; sign in with Google again',
+        'INVALID_GOOGLE_EXCHANGE_CODE',
+      );
+    };
+    const code = typeof input.code === 'string' ? input.code.trim() : '';
+    if (!code) throw invalid();
+    const claimed = await googleExchangeCodes.claimByCodeHash(hashToken(code), now());
+    if (!claimed) throw invalid();
+    const user = userRepository.findById ? await userRepository.findById(claimed.user) : null;
+    if (!user) throw invalid();
+    if (user.role && user.role !== 'merchant') {
+      throw new AppError(
+        403,
+        'Admin accounts must sign in through the admin login',
+        'ADMIN_LOGIN_REQUIRED',
+      );
+    }
+    attempts.recordSuccess(throttleKey, meta.ip);
+    return signIn(user, meta);
+  }
+
   // Google callback + account linking (RA-03 S1-19/S1-20 registration,
   // RA-05 S1-27..S1-29 login, D-09). Mode comes from the signed state
   // (default 'register' for callbacks started before modes existed):
@@ -502,7 +565,7 @@ function createAuthService({
   //   409 GOOGLE_NOT_LINKED directing the merchant to register first.
   // - Admin/support accounts are refused in both modes
   //   (403 ADMIN_LOGIN_REQUIRED; mandatory-TOTP admin login only).
-  async function googleCallback({ code, state, termsAccepted } = {}, meta = {}) {
+  async function googleCallback({ code, state, termsAccepted } = {}) {
     if (!code) throw new AppError(400, 'Authorization code is required', 'VALIDATION_ERROR');
     const stateData = google.decodeState(state);
     const mode = stateData.mode === 'login' ? 'login' : 'register';
@@ -522,7 +585,7 @@ function createAuthService({
             'ADMIN_LOGIN_REQUIRED',
           );
         }
-        return signIn(byGoogleId, meta);
+        return issueGoogleExchangeCode(byGoogleId);
       }
     }
 
@@ -563,7 +626,7 @@ function createAuthService({
           googleId: profile.googleId,
           authProvider: existing.authProvider === 'google' ? 'google' : 'local+google',
         })) || existing;
-      return signIn(linked, meta);
+      return issueGoogleExchangeCode(linked);
     }
 
     if (mode === 'login') {
@@ -593,7 +656,7 @@ function createAuthService({
     // New Google registration is already email-verified by Google, so the
     // welcome email fires here (once, at creation). Failure is non-fatal.
     await sendWelcomeEmailWithRetry(user);
-    return signIn(user, meta);
+    return issueGoogleExchangeCode(user);
   }
 
   // RA-06 (S1-31): always the same generic response, whether or not an
@@ -915,6 +978,7 @@ function createAuthService({
     resendVerification,
     getGoogleAuthUrl,
     googleCallback,
+    exchangeGoogleCode,
     forgotPassword,
     resetPassword,
     createSupportInvite,
@@ -929,6 +993,7 @@ function createAuthService({
     hashPassword: hash,
     userRepository,
     supportInviteRepository: supportInvites,
+    googleExchangeCodeRepository: googleExchangeCodes,
     sessionRepository: sessions,
     loginAttempts: attempts,
   };
@@ -958,4 +1023,5 @@ module.exports = {
   hashToken,
   PASSWORD_RESET_TTL_MS,
   SUPPORT_INVITE_TTL_MS,
+  GOOGLE_EXCHANGE_CODE_TTL_MS,
 };
