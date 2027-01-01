@@ -54,7 +54,10 @@ function createAuthRoutes(
       loginAttempts: attempts,
     });
   const controller = createAuthController(service, admin);
-  const requireAuth = createRequireAuth({ userRepository: repository });
+  const requireAuth = createRequireAuth({
+    userRepository: repository,
+    sessionRepository: sessions,
+  });
   const router = express.Router();
   router.post('/register', controller.register);
   router.post('/login', createLoginRateLimit(attempts), controller.login);

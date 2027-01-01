@@ -5,14 +5,20 @@ const { createRequireAuth, createRequireEnrolmentAuth } = require('../middleware
 const { requireRole, requireTwoFactorVerified, ADMIN_ROLES } = require('../middleware/requireRole');
 const { createLoginRateLimit } = require('../middleware/rateLimit');
 
-function createAdminRoutes({ authService, adminService, userRepository, loginAttempts } = {}) {
+function createAdminRoutes({
+  authService,
+  adminService,
+  userRepository,
+  sessionRepository,
+  loginAttempts,
+} = {}) {
   const repository = userRepository || (authService && authService.userRepository);
   const attempts = loginAttempts || (authService && authService.loginAttempts) || undefined;
   const service =
     adminService ||
     createAdminService({ userRepository: repository, authService, loginAttempts: attempts });
   const controller = createAdminController(service, authService);
-  const requireAuth = createRequireAuth({ userRepository: repository });
+  const requireAuth = createRequireAuth({ userRepository: repository, sessionRepository });
   const requireEnrolmentAuth = createRequireEnrolmentAuth({ userRepository: repository });
   const router = express.Router();
 

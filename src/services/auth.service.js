@@ -373,7 +373,25 @@ function createAuthService({
   // the same session family plus a new access token. Reuse of an
   // already-rotated token is treated as theft: the entire family is
   // revoked. Unknown/expired/revoked tokens all get the same generic 401.
+  // Two tabs can present the same refresh token at the same moment. The second
+  // one is told to retry instead of being treated as token theft. A replay after
+  // the first has finished still revokes the whole family.
+  const refreshing = new Set();
+
   async function refresh(input = {}, meta = {}) {
+    const key = hashToken(input.refreshToken || '');
+    if (refreshing.has(key)) {
+      throw new AppError(409, 'This session is already being renewed', 'REFRESH_IN_PROGRESS');
+    }
+    refreshing.add(key);
+    try {
+      return await rotate(input, meta);
+    } finally {
+      refreshing.delete(key);
+    }
+  }
+
+  async function rotate(input = {}, meta = {}) {
     const invalid = () =>
       new AppError(401, 'Invalid or expired refresh token', 'INVALID_REFRESH_TOKEN');
     const presented = String(input.refreshToken || '');

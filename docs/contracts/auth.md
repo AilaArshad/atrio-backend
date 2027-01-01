@@ -719,3 +719,11 @@ by `requireRole` (`403 FORBIDDEN`, `401` unauthenticated).
 
 Suspend/plan handlers are guard-only stubs (`501 NOT_IMPLEMENTED` for
 super_admin) until the AD epic, behind these same guards.
+
+## Session ending and parallel refresh (RA-07)
+
+- After logout, session revoke, reuse detection or password reset, access tokens
+  of that session family are refused at once (`401 INVALID_TOKEN`).
+- Two refresh calls with the same token at the same moment: one rotates, the
+  other gets `409 REFRESH_IN_PROGRESS` and should retry with the new stored
+  token. A replay after rotation has finished still revokes the family.

@@ -107,12 +107,16 @@ function createApp({
       authService: service,
       adminService: admin,
       userRepository: repository,
+      sessionRepository: sessions,
       loginAttempts: attempts,
     }),
   );
   // Verified-email gate placeholder (S1-14..S1-17): publish/AI-quota routes
   // in later sprints mount the same requireVerifiedEmail guard.
-  app.use('/api/merchant', createMerchantRoutes({ userRepository: repository }));
+  app.use(
+    '/api/merchant',
+    createMerchantRoutes({ userRepository: repository, sessionRepository: sessions }),
+  );
   // Unknown routes return the standard JSON error shape, not Express HTML.
   app.use((req, res) => {
     res.status(404).json({ error: { message: 'Route not found', code: 'NOT_FOUND' } });
