@@ -186,7 +186,7 @@ describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, (
     expect(repo.users.get(inviteEmail).passwordHash).not.toBe(strongPassword);
   });
 
-  it('reused, expired and unknown invite tokens get the same generic refusal', async () => {
+  it('reused, expired, revoked and unknown invite tokens get distinct codes', async () => {
     const { app, tokens, sent, invites } = testApp();
     await invite(app, tokens);
     const body = {
@@ -202,7 +202,7 @@ describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, (
       .post('/api/auth/support/accept-invite')
       .send({ token: sent[0].token, ...body });
     expect(reused.status).toBe(400);
-    expect(reused.body.error.code).toBe('INVALID_INVITE_TOKEN');
+    expect(reused.body.error.code).toBe('INVITE_ALREADY_USED');
 
     // Fresh invite, then force it expired.
     await invite(app, tokens, 'late@example.com');
@@ -212,14 +212,22 @@ describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, (
       .post('/api/auth/support/accept-invite')
       .send({ token: sent[1].token, ...body });
     expect(expired.status).toBe(400);
-    expect(expired.body.error.code).toBe('INVALID_INVITE_TOKEN');
-    expect(expired.body.error.message).toBe(reused.body.error.message);
+    expect(expired.body.error.code).toBe('INVITE_EXPIRED');
+
+    // Superseded (revoked) invite.
+    await invite(app, tokens, 'revoked@example.com');
+    await invite(app, tokens, 'revoked@example.com');
+    const revoked = await request(app)
+      .post('/api/auth/support/accept-invite')
+      .send({ token: sent[2].token, ...body });
+    expect(revoked.status).toBe(400);
+    expect(revoked.body.error.code).toBe('INVITE_REVOKED');
 
     const unknown = await request(app)
       .post('/api/auth/support/accept-invite')
       .send({ token: 'not-a-real-token', ...body });
     expect(unknown.status).toBe(400);
-    expect(unknown.body.error.message).toBe(reused.body.error.message);
+    expect(unknown.body.error.code).toBe('INVALID_INVITE_TOKEN');
   });
 
   it('weak password is refused without consuming the token', async () => {
@@ -337,6 +345,11 @@ describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, (
       .send({ code: totpCode(enrol.body.secret) });
     expect(verify.status).toBe(200);
     expect(verify.body.totpEnabled).toBe(true);
+    // Same as Super Admin: 8 recovery codes once + full session.
+    expect(verify.body.recoveryCodes).toHaveLength(8);
+    expect(verify.body.accessToken).toBeTruthy();
+    expect(verify.body.refreshToken).toBeTruthy();
+    expect(verify.body.twoFactorVerified).toBe(true);
     expect(repo.users.get(inviteEmail).totpEnabled).toBe(true);
 
     // Now a code is mandatory at login.
@@ -357,6 +370,96 @@ describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, (
     expect(full.body.accessToken).toBeTruthy();
     expect(full.body.refreshToken).toBeTruthy();
     expect(full.body.user.role).toBe('platform_support');
+  });
+
+  it('pending list, resend and revoke work for super_admin only', async () => {
+    const { app, tokens, sent } = testApp();
+    const created = await invite(app, tokens);
+    expect(created.status).toBe(201);
+    expect(created.body.id).toBeTruthy();
+    await invite(app, tokens, 'second@example.com');
+
+    for (const token of [tokens.merchant, tokens.support]) {
+      const denied = await request(app)
+        .get('/api/admin/support/invites')
+        .set('Authorization', `Bearer ${token}`);
+      expect(denied.status).toBe(403);
+    }
+    const anon = await request(app).get('/api/admin/support/invites');
+    expect(anon.status).toBe(401);
+
+    const list = await request(app)
+      .get('/api/admin/support/invites')
+      .set('Authorization', `Bearer ${tokens.admin}`);
+    expect(list.status).toBe(200);
+    expect(list.body.invites).toHaveLength(2);
+    const first = list.body.invites.find((i) => i.email === inviteEmail);
+    expect(first.id).toBe(created.body.id);
+    expect(first.status).toBe('pending');
+    expect(first.sentAt).toBeTruthy();
+    expect(first.expiresAt).toBeTruthy();
+    expect(first.tokenHash).toBeUndefined();
+
+    // Resend: new id/token, old link revoked, still one pending row.
+    const resent = await request(app)
+      .post(`/api/admin/support/invites/${first.id}/resend`)
+      .set('Authorization', `Bearer ${tokens.admin}`)
+      .send({});
+    expect(resent.status).toBe(201);
+    expect(resent.body.id).not.toBe(first.id);
+    expect(sent).toHaveLength(3);
+    const oldLink = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[0].token,
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+    expect(oldLink.status).toBe(400);
+    expect(oldLink.body.error.code).toBe('INVITE_REVOKED');
+
+    const listAfter = await request(app)
+      .get('/api/admin/support/invites')
+      .set('Authorization', `Bearer ${tokens.admin}`);
+    expect(listAfter.body.invites).toHaveLength(2);
+    expect(listAfter.body.invites.some((i) => i.id === resent.body.id)).toBe(true);
+
+    // Revoke via DELETE; link dies, row leaves pending list.
+    const revoked = await request(app)
+      .delete(`/api/admin/support/invites/${resent.body.id}`)
+      .set('Authorization', `Bearer ${tokens.admin}`);
+    expect(revoked.status).toBe(200);
+    expect(revoked.body.status).toBe('revoked');
+    const deadLink = await request(app).post('/api/auth/support/accept-invite').send({
+      token: sent[2].token,
+      name: 'New Support',
+      password: strongPassword,
+      confirmPassword: strongPassword,
+    });
+    expect(deadLink.body.error.code).toBe('INVITE_REVOKED');
+
+    // Revoke again / resend revoked / unknown id: distinct refusals.
+    const again = await request(app)
+      .post(`/api/admin/support/invites/${resent.body.id}/revoke`)
+      .set('Authorization', `Bearer ${tokens.admin}`)
+      .send({});
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe('INVITE_REVOKED');
+    const resendRevoked = await request(app)
+      .post(`/api/admin/support/invites/${resent.body.id}/resend`)
+      .set('Authorization', `Bearer ${tokens.admin}`)
+      .send({});
+    expect(resendRevoked.status).toBe(409);
+    const missing = await request(app)
+      .delete('/api/admin/support/invites/invite-999')
+      .set('Authorization', `Bearer ${tokens.admin}`);
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe('INVITE_NOT_FOUND');
+
+    const finalList = await request(app)
+      .get('/api/admin/support/invites')
+      .set('Authorization', `Bearer ${tokens.admin}`);
+    expect(finalList.body.invites).toHaveLength(1);
+    expect(finalList.body.invites[0].email).toBe('second@example.com');
   });
 
   it('TOTP service round-trips encryption and verifies RFC 6238 codes', () => {

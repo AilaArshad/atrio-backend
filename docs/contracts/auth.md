@@ -518,10 +518,48 @@ email supersedes any pending one. The invite email is sent via the shared
 mail service (Brevo, currently paused); a failed/skipped send is logged
 and never fails the request.
 
-- `201 { email, role: "platform_support", expiresAt, message }` — the raw
-  token is never returned, only emailed.
+- `201 { id, email, role: "platform_support", status: "pending", sentAt,
+createdAt, expiresAt, message }` — the raw token is never returned, only
+  emailed.
 - `400 VALIDATION_ERROR` — invalid email.
 - `409 EMAIL_EXISTS` — an account with this email already exists.
+
+### GET /api/admin/support/invites
+
+Auth: `super_admin` only, 2FA-verified session (same guards as create).
+
+Lists pending invitations only (unused, unrevoked, unexpired), newest
+first. Token hashes are never returned.
+
+- `200 { invites: [{ id, email, role: "platform_support",
+status: "pending", sentAt, createdAt, expiresAt, invitedBy }] }`
+- `401 UNAUTHORIZED` / `403 FORBIDDEN` — as create.
+
+### POST /api/admin/support/invites/:id/resend
+
+Auth: `super_admin` only, 2FA-verified session.
+
+Issues a brand-new token with a fresh 48-hour expiry, emails it, and
+supersedes the old invite (the previous link then returns
+`INVITE_REVOKED`). An expired-but-unused invite may be resent.
+
+- `201 { id, email, role, status: "pending", sentAt, createdAt,
+expiresAt, message }` — `id` is the new invite's id.
+- `404 INVITE_NOT_FOUND` — unknown id.
+- `409 INVITE_ALREADY_USED` / `409 INVITE_REVOKED` — cannot resend.
+- `409 EMAIL_EXISTS` — an account with this email now exists.
+
+### DELETE /api/admin/support/invites/:id
+
+Auth: `super_admin` only, 2FA-verified session.
+(`POST /api/admin/support/invites/:id/revoke` is accepted as an alias.)
+
+Revokes a pending invitation; its link can no longer be accepted
+(`INVITE_REVOKED`).
+
+- `200 { id, email, role, status: "revoked", revokedAt, message }`
+- `404 INVITE_NOT_FOUND` — unknown id.
+- `409 INVITE_ALREADY_USED` / `409 INVITE_REVOKED` — already used/revoked.
 
 ### POST /api/auth/support/accept-invite
 
@@ -539,8 +577,10 @@ token is consumed (single-use).
   is a short-lived (30m) single-purpose token that only authorizes the
   2FA enrolment endpoints below; it is not an access token.
 - `400 VALIDATION_ERROR` — missing name or weak/mismatched/common password.
-- `400 INVALID_INVITE_TOKEN` — unknown, expired, superseded, or already
-  used token (same generic message for all).
+- `400 INVALID_INVITE_TOKEN` — unknown token.
+- `400 INVITE_EXPIRED` — token past its 48-hour expiry.
+- `400 INVITE_REVOKED` — revoked or superseded by a newer invite/resend.
+- `400 INVITE_ALREADY_USED` — token already accepted (single-use).
 - `429 RATE_LIMITED` — repeated invalid-token attempts from one IP hit the
   progressive lockout (S1-41); password-rule rejections are not counted.
 - `409 EMAIL_EXISTS` — the email was registered after the invite was sent.
@@ -560,9 +600,12 @@ enabled; calling again before verification replaces the pending secret.
 
 Auth: as enrol. Request: `{ code }` (6-digit TOTP; ±1 step drift allowed).
 
-- `200 { totpEnabled: true, message }` — enrolment complete; sign in with
-  password + code.
-- `400 TOTP_NOT_STARTED` — enrol was not called first.
+- `200 { user, accessToken, refreshToken, tokenType: "Bearer",
+totpEnabled: true, twoFactorEnabled: true, twoFactorVerified: true,
+recoveryCodes }` — same as Super Admin verify: `recoveryCodes` (8 codes)
+  returned once and stored hashed, full session issued. Recovery codes
+  can later be presented as `recoveryCode` to support-login (single-use).
+- `400 TOTP_ENROLMENT_NOT_STARTED` — enrol was not called first.
 - `401 INVALID_TOTP` — wrong code; 2FA stays disabled.
 - `429 RATE_LIMITED` — repeated wrong codes hit the progressive lockout
   (S1-41, same shared enrolment flow as `/api/admin/auth/2fa/verify`).
@@ -585,7 +628,8 @@ Invite creation requires a 2FA-verified `super_admin` session.
 
 ## POST /api/admin/auth/support-login (S1-49/S1-50/S1-51)
 
-Support sign-in. Request: `{ email, password, totpCode }`.
+Support sign-in. Request: `{ email, password, totpCode }` (or
+`recoveryCode` instead of `totpCode`; single-use).
 
 - `platform_support` accounts ONLY. Merchant and `super_admin` credentials
   are refused with the same generic `401 INVALID_CREDENTIALS`

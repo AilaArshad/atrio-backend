@@ -15,6 +15,36 @@ function createMongooseSupportInviteRepository(model = SupportInvite) {
     async findByTokenHash(hash) {
       return model.findOne({ tokenHash: hash }).select('+tokenHash').lean();
     },
+    async findById(id) {
+      try {
+        return await model.findById(id).lean();
+      } catch (err) {
+        if (err.name === 'CastError') return null;
+        throw err;
+      }
+    },
+    // Pending = unused, unrevoked and not yet expired (newest first).
+    async listPending(now) {
+      return model
+        .find({ usedAt: null, revokedAt: null, expiresAt: { $gt: now } })
+        .sort({ createdAt: -1 })
+        .lean();
+    },
+    // Atomic revoke: only an unused, unrevoked invite can be revoked.
+    async revokeById(id, now) {
+      try {
+        return await model
+          .findOneAndUpdate(
+            { _id: id, usedAt: null, revokedAt: null },
+            { $set: { revokedAt: now } },
+            { new: true },
+          )
+          .lean();
+      } catch (err) {
+        if (err.name === 'CastError') return null;
+        throw err;
+      }
+    },
     // A fresh invite for an email supersedes any still-pending one.
     async revokePendingForEmail(email, now) {
       await model.updateMany(
@@ -48,7 +78,14 @@ function createInMemorySupportInviteRepository() {
     invites,
     async create(data) {
       sequence += 1;
-      const invite = { _id: `invite-${sequence}`, usedAt: null, revokedAt: null, ...data };
+      const invite = {
+        _id: `invite-${sequence}`,
+        usedAt: null,
+        revokedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        ...data,
+      };
       invites.set(invite._id, invite);
       const rest = { ...invite };
       delete rest.tokenHash;
@@ -56,6 +93,26 @@ function createInMemorySupportInviteRepository() {
     },
     async findByTokenHash(hash) {
       return [...invites.values()].find((invite) => invite.tokenHash === hash) || null;
+    },
+    async findById(id) {
+      return invites.get(String(id)) || null;
+    },
+    async listPending(now) {
+      return [...invites.values()]
+        .filter(
+          (invite) =>
+            !invite.usedAt &&
+            !invite.revokedAt &&
+            new Date(invite.expiresAt).getTime() > now.getTime(),
+        )
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    },
+    async revokeById(id, now) {
+      const invite = invites.get(String(id));
+      if (!invite || invite.usedAt || invite.revokedAt) return null;
+      invite.revokedAt = now;
+      invite.updatedAt = now;
+      return invite;
     },
     async revokePendingForEmail(email, now) {
       for (const invite of invites.values()) {
