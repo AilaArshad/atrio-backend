@@ -9,6 +9,11 @@ Request: `{ name, email, password, confirmPassword, termsAccepted: true }`
 
 Rules: valid email (stored lowercase, unique — one store per merchant email);
 password ≥ 10 chars, confirm must match, common passwords rejected;
+Rules (register, reset-password, accept-invite): name at most 100 characters;
+password 10 to 72 bytes; passwords found in known breaches are refused (Have I
+Been Pwned range API, only a 5-character hash prefix is sent; if it cannot be
+reached the local common-password list still applies). A simultaneous duplicate
+registration returns `409 EMAIL_EXISTS`.
 terms acceptance required and recorded with timestamp + version.
 Password stored only as bcrypt hash; never returned.
 

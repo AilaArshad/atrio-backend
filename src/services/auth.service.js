@@ -6,6 +6,7 @@ const { isCommonPassword } = require('../utils/commonPasswords');
 const tokenService = require('./token.service');
 const { createInMemorySessionRepository } = require('../repositories/session.repository');
 const { createMailService } = require('./mail.service');
+const { createBreachedPasswordService } = require('./breachedPassword.service');
 const { createGoogleService } = require('./google.service');
 const {
   createLoginAttemptService,
@@ -32,9 +33,18 @@ function normalizeEmail(email) {
 }
 
 // Shared by registration and password reset (RA-06): same rules both places.
+// bcrypt reads only the first 72 bytes, so longer passwords are refused rather
+// than silently truncated.
+const MAX_PASSWORD_BYTES = 72;
+const MAX_NAME_LENGTH = 100;
+const BREACHED_MESSAGE = 'This password has appeared in a data breach; choose a different password';
+
 function validatePassword(password, confirmPassword) {
   const errors = [];
   if (password.length < 10) errors.push('Password must be at least 10 characters');
+  if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+    errors.push('Password must be at most 72 characters');
+  }
   if (password !== confirmPassword) errors.push('Passwords do not match');
   if (password && isCommonPassword(password)) {
     errors.push('Password is too common; choose a stronger password');
@@ -49,6 +59,7 @@ function validateRegistration(input) {
   const password = String(input.password || '');
   const confirmPassword = String(input.confirmPassword || '');
   if (!name) errors.push('Name is required');
+  if (name.length > MAX_NAME_LENGTH) errors.push('Name must be at most 100 characters');
   if (!EMAIL_RE.test(email)) errors.push('A valid email is required');
   errors.push(...validatePassword(password, confirmPassword));
   if (input.termsAccepted !== true) errors.push('Terms acceptance is required');
@@ -72,6 +83,7 @@ function createAuthService({
   loginAttempts,
   supportInviteRepository,
   googleExchangeCodeRepository,
+  breachChecker,
   logger = console,
   now = () => new Date(),
 }) {
@@ -89,6 +101,18 @@ function createAuthService({
   // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
   // supply a fake clock / config and reset state between cases.
   const attempts = loginAttempts || createLoginAttemptService();
+  // No network calls from the test suite unless a checker is injected.
+  const breaches =
+    breachChecker ||
+    (process.env.NODE_ENV === 'test'
+      ? { isBreached: async () => false }
+      : createBreachedPasswordService({ logger }));
+
+  async function assertNotBreached(password) {
+    if (await breaches.isBreached(password)) {
+      throw new AppError(400, BREACHED_MESSAGE, 'VALIDATION_ERROR');
+    }
+  }
 
   // Rate limiting beyond login (S1-41, RA-08), reusing the loginAttempt
   // tracker with purpose-namespaced identifiers so endpoints throttle
@@ -182,24 +206,34 @@ function createAuthService({
     // S1-41: repeated registration attempts for the same email+IP (the
     // duplicate-email probe) throttle like login failures. Validation errors
     // above are not counted: they reveal nothing about the account.
+    await assertNotBreached(password);
     const throttleKey = `register:${email}`;
     assertNotThrottled(throttleKey, meta.ip);
+    const emailExists = () =>
+      new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
     const existing = await userRepository.findByEmail(email);
     if (existing) {
       recordThrottledFailure(throttleKey, meta.ip);
-      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+      throw emailExists();
     }
-    const user = await userRepository.create({
-      name,
-      email,
-      passwordHash: await hash(password),
-      role: 'merchant',
-      emailVerified: false,
-      authProvider: 'local',
-      tokenVersion: 0,
-      termsAcceptedAt: new Date(),
-      termsVersion: CURRENT_TERMS_VERSION,
-    });
+    let user;
+    try {
+      user = await userRepository.create({
+        name,
+        email,
+        passwordHash: await hash(password),
+        role: 'merchant',
+        emailVerified: false,
+        authProvider: 'local',
+        tokenVersion: 0,
+        termsAcceptedAt: new Date(),
+        termsVersion: CURRENT_TERMS_VERSION,
+      });
+    } catch (err) {
+      // Simultaneous registrations: the unique email index is the final guard.
+      if (err && err.code === 11000) throw emailExists();
+      throw err;
+    }
     // Registration must not fail if verification email sending fails
     // (e.g. provider review pause); log and let the merchant resend.
     try {
@@ -719,6 +753,7 @@ function createAuthService({
     // 429 while locked before any token lookup).
     const errors = validatePassword(newPassword, confirmPassword);
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    await assertNotBreached(newPassword);
     const throttleKey = 'reset-password-token';
     assertNotThrottled(throttleKey, meta.ip);
     const invalid = () => {
@@ -906,6 +941,7 @@ function createAuthService({
     if (!name) errors.push('Name is required');
     errors.push(...validatePassword(password, confirmPassword));
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    await assertNotBreached(password);
     // S1-41: invite-token guessing throttled per IP like reset tokens.
     // Password-rule rejections above are not counted / do not consume it.
     const throttleKey = 'support-accept-invite-token';
