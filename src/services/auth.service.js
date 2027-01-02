@@ -197,7 +197,25 @@ function createAuthService({
       emailVerificationTokenHash: hashToken(token),
       emailVerificationExpiresAt: new Date(now().getTime() + VERIFICATION_TTL_MS),
     });
-    await mail.sendVerificationEmail({ to: user.email, name: user.name, token });
+    await sendWithRetry('Verification', user, () =>
+      mail.sendVerificationEmail({ to: user.email, name: user.name, token }),
+    );
+  }
+
+  // RA-02: one retry on failure, then log and give up. A failed email never
+  // fails or rolls back the action that triggered it. A skipped send (mail not
+  // configured) is not retried: retrying cannot fix missing configuration.
+  async function sendWithRetry(label, user, send) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const result = await send();
+        if (!result || !result.failed) return;
+        logger.error(`${label} email attempt ${attempt} failed for ${user.email}`);
+      } catch (err) {
+        logger.error(`${label} email attempt ${attempt} failed for ${user.email}:`, err.message);
+      }
+    }
+    logger.error(`${label} email giving up after retry for ${user.email}`);
   }
 
   async function register(input = {}, meta = {}) {
@@ -254,22 +272,12 @@ function createAuthService({
   // fires at most once per account through this path. Accounts created
   // already-verified via Google registration get the same welcome email
   // at creation (see googleCallback); Google login/link never sends it.
-  // One retry on failure, then log and give up: a failed/skipped welcome
-  // email never fails or rolls back verification, which has already been
-  // recorded before this runs. A skipped send (mail not configured) is
-  // not retried — retrying cannot fix missing configuration.
+  // Retried once by sendWithRetry.
   async function sendWelcomeEmailWithRetry(user) {
     if (!mail.sendWelcomeEmail) return;
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        const result = await mail.sendWelcomeEmail({ to: user.email, name: user.name });
-        if (!result || !result.failed) return;
-        logger.error(`Welcome email attempt ${attempt} failed for ${user.email}`);
-      } catch (err) {
-        logger.error(`Welcome email attempt ${attempt} failed for ${user.email}:`, err.message);
-      }
-    }
-    logger.error(`Welcome email giving up after retry for ${user.email}`);
+    await sendWithRetry('Welcome', user, () =>
+      mail.sendWelcomeEmail({ to: user.email, name: user.name }),
+    );
   }
 
   async function verifyEmail(token, meta = {}) {
