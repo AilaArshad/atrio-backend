@@ -9,6 +9,11 @@ Request: `{ name, email, password, confirmPassword, termsAccepted: true }`
 
 Rules: valid email (stored lowercase, unique — one store per merchant email);
 password ≥ 10 chars, confirm must match, common passwords rejected;
+Rules (register, reset-password, accept-invite): name at most 100 characters;
+password 10 to 72 bytes; passwords found in known breaches are refused (Have I
+Been Pwned range API, only a 5-character hash prefix is sent; if it cannot be
+reached the local common-password list still applies). A simultaneous duplicate
+registration returns `409 EMAIL_EXISTS`.
 terms acceptance required and recorded with timestamp + version.
 Password stored only as bcrypt hash; never returned.
 
@@ -238,9 +243,13 @@ the code for tokens at Google's token endpoint and fetches the profile
 (`sub`, `email`, `email_verified`, `name`) from Google's userinfo endpoint.
 Mode and terms acceptance are read from the signed `state` issued by
 `GET /api/auth/google` (a callback with no state is treated as registration,
-as before modes existed); `?termsAccepted=true` on the callback is also
-accepted as an override in registration mode. There is no `mode` override
-on the callback.
+as before modes existed). Terms and mode are read only from the signed state;
+query parameters on the callback cannot override them.
+
+A **new** registration creates the account and redirects (302) to
+`<FRONTEND_URL>/login?registered=google` with no exchange code (RA-03: the
+merchant is taken to the login page). Sign-in of an existing or newly linked
+account redirects with the one-time code described below.
 
 Linking rules (D-09), both modes:
 
@@ -710,3 +719,23 @@ by `requireRole` (`403 FORBIDDEN`, `401` unauthenticated).
 
 Suspend/plan handlers are guard-only stubs (`501 NOT_IMPLEMENTED` for
 super_admin) until the AD epic, behind these same guards.
+
+## Session ending and parallel refresh (RA-07)
+
+- After logout, session revoke, reuse detection or password reset, access tokens
+  of that session family are refused at once (`401 INVALID_TOKEN`).
+- Two refresh calls with the same token at the same moment: one rotates, the
+  other gets `409 REFRESH_IN_PROGRESS` and should retry with the new stored
+  token. A replay after rotation has finished still revokes the family.
+
+## Support accounts (RA-09)
+
+Both endpoints: `super_admin` only, 2FA-verified session.
+
+- `GET /api/admin/support/accounts` returns `200 { accounts: [{ id, name, email,
+twoFactorEnabled, createdAt, deactivatedAt }] }`.
+- `POST /api/admin/support/accounts/:id/deactivate` returns `200` with the
+  account and `status: "deactivated"`. Its sessions and every token already
+  issued stop working at once, and later sign-ins get
+  `403 ACCOUNT_DEACTIVATED`. `404 SUPPORT_ACCOUNT_NOT_FOUND` for any account
+  that is not a support account; `409 ALREADY_DEACTIVATED`.

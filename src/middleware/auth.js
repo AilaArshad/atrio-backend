@@ -11,10 +11,14 @@ const { ADMIN_ROLES } = require('./requireRole');
 // issued before the reset is rejected here (all sessions signed out, RA-06).
 // Attaches the user record as req.user and the token payload as req.auth;
 // req.auth.sid / req.auth.familyId identify the session family (S1-34/S1-37)
-// that logout revokes. An access token issued before logout stays valid
-// until its short expiry, but it can no longer be refreshed once the family
-// is revoked.
-function createRequireAuth({ userRepository, verifyToken = verifyAccessToken, verify } = {}) {
+// that logout revokes. Once that family is logged out or revoked, its access
+// tokens are refused too (RA-07: logging out ends the session).
+function createRequireAuth({
+  userRepository,
+  sessionRepository,
+  verifyToken = verifyAccessToken,
+  verify,
+} = {}) {
   const verifyFn = verify || verifyToken;
   return async function requireAuth(req, res, next) {
     try {
@@ -38,6 +42,14 @@ function createRequireAuth({ userRepository, verifyToken = verifyAccessToken, ve
         if (!isTokenVersionCurrent(payload, user)) {
           throw new AppError(401, 'Invalid or expired token', 'INVALID_TOKEN');
         }
+      }
+      if (
+        payload.familyId &&
+        sessionRepository &&
+        sessionRepository.isFamilyEnded &&
+        (await sessionRepository.isFamilyEnded(payload.familyId))
+      ) {
+        throw new AppError(401, 'Invalid or expired token', 'INVALID_TOKEN');
       }
       req.user = user || {
         id: String(payload.sub),

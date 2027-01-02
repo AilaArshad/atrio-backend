@@ -53,6 +53,17 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
   // Branded template; logo is exact Atrio PNG served at /assets/atrio-logo.png
   // (Gmail strips inline SVG, so reference hosted PNG by absolute URL).
 
+  // Colours of the Figma email frames. Inline styles carry the light design;
+  // mail apps that honour the phone's dark theme apply these on top.
+  const DARK_STYLE =
+    '<meta name="color-scheme" content="light dark">' +
+    '<meta name="supported-color-schemes" content="light dark">' +
+    '<style>:root{color-scheme:light dark;}@media (prefers-color-scheme:dark){' +
+    '.a-page{background:#101010 !important;}.a-card{background:#1a1a1a !important;}' +
+    '.a-head{color:#f1f4ee !important;}.a-text{color:#d9ded6 !important;}' +
+    '.a-muted{color:#9aa396 !important;}.a-link{color:#8aab8e !important;}' +
+    '.a-foot{background:#1a1a1a !important;border-top-color:#2e2e2e !important;}}</style>';
+
   function renderEmail({ name, heading, paragraphs, ctaLabel, ctaLink, expiryNote, ignoreNote }) {
     const greeting = name ? `Hi ${name},` : 'Hi,';
     const textContent =
@@ -65,33 +76,33 @@ function createMailService({ fetchImpl, env = process.env, logger = console } = 
     const bodyHtml = paragraphs
       .map(
         (t) =>
-          `<p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#333333;">${escapeHtml(t)}</p>`,
+          `<p class="a-text" style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#333333;">${escapeHtml(t)}</p>`,
       )
       .join('');
     const ctaHtml = ctaLink
       ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 16px;"><tr>` +
-        `<td style="border-radius:6px;background:#9E2A2B;">` +
+        `<td style="border-radius:6px;background:#5f7d63;">` +
         `<a href="${escapeHtml(ctaLink)}" style="display:inline-block;padding:12px 28px;font-size:15px;font-weight:bold;color:#ffffff;text-decoration:none;">${escapeHtml(ctaLabel)}</a>` +
         `</td></tr></table>` +
-        `<p style="margin:0 0 16px;font-size:13px;line-height:1.6;color:#666666;">If the button does not work, copy this link into your browser:<br><a href="${escapeHtml(ctaLink)}" style="color:#9E2A2B;">${escapeHtml(ctaLink)}</a></p>`
+        `<p class="a-muted" style="margin:0 0 16px;font-size:13px;line-height:1.6;color:#666666;">If the button does not work, copy this link into your browser:<br><a class="a-link" href="${escapeHtml(ctaLink)}" style="color:#5f7d63;">${escapeHtml(ctaLink)}</a></p>`
       : '';
     const htmlContent =
-      `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4;padding:24px 0;font-family:Arial,Helvetica,sans-serif;">` +
-      `<tr><td align="center"><table role="presentation" width="560" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;overflow:hidden;">` +
-      `<tr><td style="padding:24px 32px;border-bottom:3px solid #9E2A2B;">` +
+      `${DARK_STYLE}<table role="presentation" class="a-page" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4;padding:24px 0;font-family:Arial,Helvetica,sans-serif;">` +
+      `<tr><td align="center"><table role="presentation" width="560" class="a-card" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;overflow:hidden;">` +
+      `<tr><td style="padding:24px 32px;border-bottom:3px solid #5f7d63;">` +
       `<img src="${backendBase()}/assets/atrio-logo.png" width="160" alt="Atrio" style="display:block;width:160px;height:auto;border:0;"></td></tr>` +
       `<tr><td style="padding:32px;">` +
-      `<p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#333333;">${escapeHtml(greeting)}</p>` +
-      `<h1 style="margin:0 0 16px;font-size:20px;color:#1a1a1a;">${escapeHtml(heading)}</h1>` +
+      `<p class="a-text" style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#333333;">${escapeHtml(greeting)}</p>` +
+      `<h1 class="a-head" style="margin:0 0 16px;font-size:20px;color:#1a1a1a;">${escapeHtml(heading)}</h1>` +
       bodyHtml +
       ctaHtml +
       (expiryNote
-        ? `<p style="margin:0 0 16px;font-size:13px;line-height:1.6;color:#666666;">${escapeHtml(expiryNote)}</p>`
+        ? `<p class="a-muted" style="margin:0 0 16px;font-size:13px;line-height:1.6;color:#666666;">${escapeHtml(expiryNote)}</p>`
         : '') +
-      `<p style="margin:24px 0 0;font-size:15px;line-height:1.6;color:#333333;">Warm regards,<br><strong>Team Atrio</strong><br>Atrio \u2014 AI E-Commerce Store Builder</p>` +
+      `<p class="a-text" style="margin:24px 0 0;font-size:15px;line-height:1.6;color:#333333;">Warm regards,<br><strong>Team Atrio</strong><br>Atrio \u2014 AI E-Commerce Store Builder</p>` +
       `</td></tr>` +
       (ignoreNote
-        ? `<tr><td style="padding:16px 32px;background:#fafafa;border-top:1px solid #eeeeee;"><p style="margin:0;font-size:12px;line-height:1.6;color:#888888;">${escapeHtml(ignoreNote)}</p></td></tr>`
+        ? `<tr><td class="a-foot" style="padding:16px 32px;background:#fafafa;border-top:1px solid #eeeeee;"><p class="a-muted" style="margin:0;font-size:12px;line-height:1.6;color:#888888;">${escapeHtml(ignoreNote)}</p></td></tr>`
         : '') +
       `</table></td></tr></table>`;
     return { textContent, htmlContent };

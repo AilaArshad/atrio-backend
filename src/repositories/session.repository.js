@@ -13,8 +13,14 @@ const Session = require('../models/Session');
 //   revokeAllForUser(userId, data)        -> number of sessions newly revoked
 //   listActiveForUser(userId, now)        -> active (not revoked, not expired)
 //                                            sessions, most recently used first
+// A family ends when it is logged out or revoked. Rotation does not end it.
+const ENDED_REASONS = ['logout', 'session_revoked', 'reuse_detected', 'password_reset'];
+
 function createMongooseSessionRepository(model = Session) {
   return {
+    async isFamilyEnded(familyId) {
+      return Boolean(await model.exists({ familyId, revokedReason: { $in: ENDED_REASONS } }));
+    },
     async create(data) {
       const doc = await model.create(data);
       return doc.toObject();
@@ -85,6 +91,11 @@ function createInMemorySessionRepository() {
   let counter = 0;
   return {
     sessions,
+    async isFamilyEnded(familyId) {
+      return [...sessions.values()].some(
+        (s) => s.familyId === familyId && ENDED_REASONS.includes(s.revokedReason),
+      );
+    },
     async create(data) {
       counter += 1;
       const now = new Date();

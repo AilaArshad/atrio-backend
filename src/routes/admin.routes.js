@@ -5,14 +5,20 @@ const { createRequireAuth, createRequireEnrolmentAuth } = require('../middleware
 const { requireRole, requireTwoFactorVerified, ADMIN_ROLES } = require('../middleware/requireRole');
 const { createLoginRateLimit } = require('../middleware/rateLimit');
 
-function createAdminRoutes({ authService, adminService, userRepository, loginAttempts } = {}) {
+function createAdminRoutes({
+  authService,
+  adminService,
+  userRepository,
+  sessionRepository,
+  loginAttempts,
+} = {}) {
   const repository = userRepository || (authService && authService.userRepository);
   const attempts = loginAttempts || (authService && authService.loginAttempts) || undefined;
   const service =
     adminService ||
     createAdminService({ userRepository: repository, authService, loginAttempts: attempts });
   const controller = createAdminController(service, authService);
-  const requireAuth = createRequireAuth({ userRepository: repository });
+  const requireAuth = createRequireAuth({ userRepository: repository, sessionRepository });
   const requireEnrolmentAuth = createRequireEnrolmentAuth({ userRepository: repository });
   const router = express.Router();
 
@@ -33,6 +39,12 @@ function createAdminRoutes({ authService, adminService, userRepository, loginAtt
   router.post('/support/invites/:id/resend', ...superAdminOnly, controller.resendSupportInvite);
   router.delete('/support/invites/:id', ...superAdminOnly, controller.revokeSupportInvite);
   router.post('/support/invites/:id/revoke', ...superAdminOnly, controller.revokeSupportInvite);
+  router.get('/support/accounts', ...superAdminOnly, controller.listSupportAccounts);
+  router.post(
+    '/support/accounts/:id/deactivate',
+    ...superAdminOnly,
+    controller.deactivateSupportAccount,
+  );
   // Role matrix (S1-50/S1-51): status support+admin read-only; suspend/plan
   // super_admin only (501 stubs until AD epic). All require 2FA session.
   router.get(

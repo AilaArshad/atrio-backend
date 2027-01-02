@@ -10,10 +10,10 @@ const { requireVerifiedEmail } = require('../middleware/requireVerifiedEmail');
 // restriction so the gate's admin/support exemption is observable: an
 // unverified merchant gets 403 EMAIL_NOT_VERIFIED, a verified merchant
 // passes, and super_admin/platform_support are unaffected.
-function createMerchantRoutes({ userRepository, authService } = {}) {
+function createMerchantRoutes({ userRepository, authService, sessionRepository } = {}) {
   const repository = userRepository || (authService && authService.userRepository);
   const controller = createMerchantController();
-  const requireAuth = createRequireAuth({ userRepository: repository });
+  const requireAuth = createRequireAuth({ userRepository: repository, sessionRepository });
   const router = express.Router();
   router.get('/publish-readiness', requireAuth, requireVerifiedEmail, controller.publishReadiness);
   return router;

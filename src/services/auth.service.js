@@ -6,6 +6,7 @@ const { isCommonPassword } = require('../utils/commonPasswords');
 const tokenService = require('./token.service');
 const { createInMemorySessionRepository } = require('../repositories/session.repository');
 const { createMailService } = require('./mail.service');
+const { createBreachedPasswordService } = require('./breachedPassword.service');
 const { createGoogleService } = require('./google.service');
 const {
   createLoginAttemptService,
@@ -32,9 +33,18 @@ function normalizeEmail(email) {
 }
 
 // Shared by registration and password reset (RA-06): same rules both places.
+// bcrypt reads only the first 72 bytes, so longer passwords are refused rather
+// than silently truncated.
+const MAX_PASSWORD_BYTES = 72;
+const MAX_NAME_LENGTH = 100;
+const BREACHED_MESSAGE = 'This password has appeared in a data breach; choose a different password';
+
 function validatePassword(password, confirmPassword) {
   const errors = [];
   if (password.length < 10) errors.push('Password must be at least 10 characters');
+  if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+    errors.push('Password must be at most 72 characters');
+  }
   if (password !== confirmPassword) errors.push('Passwords do not match');
   if (password && isCommonPassword(password)) {
     errors.push('Password is too common; choose a stronger password');
@@ -49,6 +59,7 @@ function validateRegistration(input) {
   const password = String(input.password || '');
   const confirmPassword = String(input.confirmPassword || '');
   if (!name) errors.push('Name is required');
+  if (name.length > MAX_NAME_LENGTH) errors.push('Name must be at most 100 characters');
   if (!EMAIL_RE.test(email)) errors.push('A valid email is required');
   errors.push(...validatePassword(password, confirmPassword));
   if (input.termsAccepted !== true) errors.push('Terms acceptance is required');
@@ -72,6 +83,7 @@ function createAuthService({
   loginAttempts,
   supportInviteRepository,
   googleExchangeCodeRepository,
+  breachChecker,
   logger = console,
   now = () => new Date(),
 }) {
@@ -89,6 +101,18 @@ function createAuthService({
   // Progressive login lockout (S1-39/S1-40, RA-08). Injectable so tests can
   // supply a fake clock / config and reset state between cases.
   const attempts = loginAttempts || createLoginAttemptService();
+  // No network calls from the test suite unless a checker is injected.
+  const breaches =
+    breachChecker ||
+    (process.env.NODE_ENV === 'test'
+      ? { isBreached: async () => false }
+      : createBreachedPasswordService({ logger }));
+
+  async function assertNotBreached(password) {
+    if (await breaches.isBreached(password)) {
+      throw new AppError(400, BREACHED_MESSAGE, 'VALIDATION_ERROR');
+    }
+  }
 
   // Rate limiting beyond login (S1-41, RA-08), reusing the loginAttempt
   // tracker with purpose-namespaced identifiers so endpoints throttle
@@ -173,7 +197,25 @@ function createAuthService({
       emailVerificationTokenHash: hashToken(token),
       emailVerificationExpiresAt: new Date(now().getTime() + VERIFICATION_TTL_MS),
     });
-    await mail.sendVerificationEmail({ to: user.email, name: user.name, token });
+    await sendWithRetry('Verification', user, () =>
+      mail.sendVerificationEmail({ to: user.email, name: user.name, token }),
+    );
+  }
+
+  // RA-02: one retry on failure, then log and give up. A failed email never
+  // fails or rolls back the action that triggered it. A skipped send (mail not
+  // configured) is not retried: retrying cannot fix missing configuration.
+  async function sendWithRetry(label, user, send) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const result = await send();
+        if (!result || !result.failed) return;
+        logger.error(`${label} email attempt ${attempt} failed for ${user.email}`);
+      } catch (err) {
+        logger.error(`${label} email attempt ${attempt} failed for ${user.email}:`, err.message);
+      }
+    }
+    logger.error(`${label} email giving up after retry for ${user.email}`);
   }
 
   async function register(input = {}, meta = {}) {
@@ -182,24 +224,34 @@ function createAuthService({
     // S1-41: repeated registration attempts for the same email+IP (the
     // duplicate-email probe) throttle like login failures. Validation errors
     // above are not counted: they reveal nothing about the account.
+    await assertNotBreached(password);
     const throttleKey = `register:${email}`;
     assertNotThrottled(throttleKey, meta.ip);
+    const emailExists = () =>
+      new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
     const existing = await userRepository.findByEmail(email);
     if (existing) {
       recordThrottledFailure(throttleKey, meta.ip);
-      throw new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS');
+      throw emailExists();
     }
-    const user = await userRepository.create({
-      name,
-      email,
-      passwordHash: await hash(password),
-      role: 'merchant',
-      emailVerified: false,
-      authProvider: 'local',
-      tokenVersion: 0,
-      termsAcceptedAt: new Date(),
-      termsVersion: CURRENT_TERMS_VERSION,
-    });
+    let user;
+    try {
+      user = await userRepository.create({
+        name,
+        email,
+        passwordHash: await hash(password),
+        role: 'merchant',
+        emailVerified: false,
+        authProvider: 'local',
+        tokenVersion: 0,
+        termsAcceptedAt: new Date(),
+        termsVersion: CURRENT_TERMS_VERSION,
+      });
+    } catch (err) {
+      // Simultaneous registrations: the unique email index is the final guard.
+      if (err && err.code === 11000) throw emailExists();
+      throw err;
+    }
     // Registration must not fail if verification email sending fails
     // (e.g. provider review pause); log and let the merchant resend.
     try {
@@ -220,22 +272,12 @@ function createAuthService({
   // fires at most once per account through this path. Accounts created
   // already-verified via Google registration get the same welcome email
   // at creation (see googleCallback); Google login/link never sends it.
-  // One retry on failure, then log and give up: a failed/skipped welcome
-  // email never fails or rolls back verification, which has already been
-  // recorded before this runs. A skipped send (mail not configured) is
-  // not retried — retrying cannot fix missing configuration.
+  // Retried once by sendWithRetry.
   async function sendWelcomeEmailWithRetry(user) {
     if (!mail.sendWelcomeEmail) return;
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        const result = await mail.sendWelcomeEmail({ to: user.email, name: user.name });
-        if (!result || !result.failed) return;
-        logger.error(`Welcome email attempt ${attempt} failed for ${user.email}`);
-      } catch (err) {
-        logger.error(`Welcome email attempt ${attempt} failed for ${user.email}:`, err.message);
-      }
-    }
-    logger.error(`Welcome email giving up after retry for ${user.email}`);
+    await sendWithRetry('Welcome', user, () =>
+      mail.sendWelcomeEmail({ to: user.email, name: user.name }),
+    );
   }
 
   async function verifyEmail(token, meta = {}) {
@@ -293,6 +335,12 @@ function createAuthService({
     };
   }
 
+  let dummyHashPromise = null;
+  function dummyHash() {
+    dummyHashPromise = dummyHashPromise || Promise.resolve(hash(crypto.randomUUID()));
+    return dummyHashPromise;
+  }
+
   async function login(input = {}, meta = {}) {
     const email = normalizeEmail(input.email);
     const password = String(input.password || '');
@@ -308,8 +356,11 @@ function createAuthService({
     // Google-only accounts have no password hash and cannot password-login;
     // that generic refusal counts as a failure, exactly like an unknown
     // email or a wrong password.
-    const ok =
-      user && password && user.passwordHash ? await compare(password, user.passwordHash) : false;
+    // Compare against a dummy hash when there is no password to check, so the
+    // response time does not reveal whether the email is registered.
+    const knownHash = user && user.passwordHash;
+    const matches = password ? await compare(password, knownHash || (await dummyHash())) : false;
+    const ok = Boolean(knownHash) && matches;
     if (!ok) {
       const after = attempts.recordFailure(email, meta.ip);
       // The failure that reaches the threshold starts the lockout and is
@@ -339,7 +390,25 @@ function createAuthService({
   // the same session family plus a new access token. Reuse of an
   // already-rotated token is treated as theft: the entire family is
   // revoked. Unknown/expired/revoked tokens all get the same generic 401.
+  // Two tabs can present the same refresh token at the same moment. The second
+  // one is told to retry instead of being treated as token theft. A replay after
+  // the first has finished still revokes the whole family.
+  const refreshing = new Set();
+
   async function refresh(input = {}, meta = {}) {
+    const key = hashToken(input.refreshToken || '');
+    if (refreshing.has(key)) {
+      throw new AppError(409, 'This session is already being renewed', 'REFRESH_IN_PROGRESS');
+    }
+    refreshing.add(key);
+    try {
+      return await rotate(input, meta);
+    } finally {
+      refreshing.delete(key);
+    }
+  }
+
+  async function rotate(input = {}, meta = {}) {
     const invalid = () =>
       new AppError(401, 'Invalid or expired refresh token', 'INVALID_REFRESH_TOKEN');
     const presented = String(input.refreshToken || '');
@@ -438,6 +507,14 @@ function createAuthService({
   // session is the one the access token was issued for; matching by family
   // keeps the flag correct even if the token predates the latest rotation.
   // Never exposes the refresh token hash or other users' sessions.
+  async function endSessionsForUser(userId) {
+    await sessions.revokeAllForUser(userId, {
+      revoked: true,
+      revokedAt: now(),
+      revokedReason: 'session_revoked',
+    });
+  }
+
   async function listSessions({ userId, sessionId, familyId } = {}) {
     const active = sessions.listActiveForUser
       ? await sessions.listActiveForUser(userId, now())
@@ -656,7 +733,8 @@ function createAuthService({
     // New Google registration is already email-verified by Google, so the
     // welcome email fires here (once, at creation). Failure is non-fatal.
     await sendWelcomeEmailWithRetry(user);
-    return issueGoogleExchangeCode(user);
+    // RA-03: a new registration goes to the login page, so no session is issued.
+    return { registered: true };
   }
 
   // RA-06 (S1-31): always the same generic response, whether or not an
@@ -719,6 +797,7 @@ function createAuthService({
     // 429 while locked before any token lookup).
     const errors = validatePassword(newPassword, confirmPassword);
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    await assertNotBreached(newPassword);
     const throttleKey = 'reset-password-token';
     assertNotThrottled(throttleKey, meta.ip);
     const invalid = () => {
@@ -906,6 +985,7 @@ function createAuthService({
     if (!name) errors.push('Name is required');
     errors.push(...validatePassword(password, confirmPassword));
     if (errors.length) throw new AppError(400, errors.join('; '), 'VALIDATION_ERROR');
+    await assertNotBreached(password);
     // S1-41: invite-token guessing throttled per IP like reset tokens.
     // Password-rule rejections above are not counted / do not consume it.
     const throttleKey = 'support-accept-invite-token';
@@ -973,6 +1053,7 @@ function createAuthService({
     refresh,
     logout,
     listSessions,
+    endSessionsForUser,
     revokeSession,
     verifyEmail,
     resendVerification,

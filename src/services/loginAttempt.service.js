@@ -117,6 +117,7 @@ function createLoginAttemptService({
       entry.lockoutLevel += 1;
       entry.lockedUntil = atMs + durationSeconds * 1000;
     }
+    if (store.save) store.save(key, entry);
     return snapshot(entry, atMs);
   }
 

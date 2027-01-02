@@ -105,8 +105,21 @@ function callbackRedirect(res) {
   return url;
 }
 
+// A brand-new registration is sent to the login page (RA-03). This follows that
+// redirect and then signs in with Google again, as the merchant would.
+async function signedTermsUrl(app, callbackUrl) {
+  if (callbackUrl.includes('state=')) return callbackUrl;
+  const start = await request(app).get('/api/auth/google?termsAccepted=true');
+  const state = new URL(start.headers.location).searchParams.get('state');
+  return `${callbackUrl}&state=${state}`;
+}
+
 async function googleSignIn(app, callbackUrl) {
-  const callback = await request(app).get(callbackUrl);
+  const url_ = await signedTermsUrl(app, callbackUrl);
+  let callback = await request(app).get(url_);
+  if (String(callback.headers.location).endsWith('/login?registered=google')) {
+    callback = await request(app).get(url_);
+  }
   const code = callbackRedirect(callback).searchParams.get('code');
   expect(code).toBeTruthy();
   return request(app).post('/api/auth/google/exchange').send({ code });
@@ -374,9 +387,33 @@ describe('Google registration welcome email', () => {
   });
 });
 
+describe('Google registration lands on the login page (RA-03)', () => {
+  it('creates the account, redirects to /login and issues no code or session', async () => {
+    const { app, repo, authService } = testApp();
+    const start = await request(app).get('/api/auth/google?termsAccepted=true');
+    const state = new URL(start.headers.location).searchParams.get('state');
+    const res = await request(app).get(`/api/auth/google/callback?code=auth-code&state=${state}`);
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe('https://app.example.com/login?registered=google');
+    expect(repo.users.size).toBe(1);
+    expect(authService.googleExchangeCodeRepository.codes.size).toBe(0);
+    expect(authService.sessionRepository.sessions.size).toBe(0);
+  });
+
+  it('ignores a termsAccepted flag added to the callback address', async () => {
+    const { app, repo } = testApp();
+    const res = await request(app).get(
+      '/api/auth/google/callback?code=auth-code&termsAccepted=true',
+    );
+    expectCallbackError(res, 'TERMS_REQUIRED');
+    expect(repo.users.size).toBe(0);
+  });
+});
+
 describe('Google secure redirect + exchange (RA-03)', () => {
   it('redirects with a hashed-stored one-time code and creates no session until exchange', async () => {
-    const { app, authService } = testApp();
+    const { app, authService, repo } = testApp();
+    await seedUser(repo, { emailVerified: true });
     const callback = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
@@ -411,7 +448,8 @@ describe('Google secure redirect + exchange (RA-03)', () => {
   });
 
   it('a code can be exchanged exactly once; replay, unknown and missing codes refuse alike', async () => {
-    const { app } = testApp();
+    const { app, repo } = testApp();
+    await seedUser(repo, { emailVerified: true });
     const callback = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
@@ -428,7 +466,8 @@ describe('Google secure redirect + exchange (RA-03)', () => {
   });
 
   it('concurrent exchanges of the same code mint exactly one session', async () => {
-    const { app, authService } = testApp();
+    const { app, authService, repo } = testApp();
+    await seedUser(repo, { emailVerified: true });
     const callback = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
@@ -442,7 +481,8 @@ describe('Google secure redirect + exchange (RA-03)', () => {
   });
 
   it('an expired code is refused and mints no session', async () => {
-    const { app, authService } = testApp();
+    const { app, authService, repo } = testApp();
+    await seedUser(repo, { emailVerified: true });
     const callback = await request(app).get(
       '/api/auth/google/callback?code=auth-code&termsAccepted=true',
     );
@@ -470,7 +510,8 @@ describe('Google secure redirect + exchange (RA-03)', () => {
   });
 
   it('FRONTEND_URL trailing slash does not double up in the redirect', async () => {
-    const { app } = testApp();
+    const { app, repo } = testApp();
+    await seedUser(repo, { emailVerified: true });
     process.env.FRONTEND_URL = 'https://app.example.com/';
     try {
       const res = await request(app).get(

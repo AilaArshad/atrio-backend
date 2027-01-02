@@ -168,8 +168,9 @@ describe('Sessions API (RA-07, S1-35/S1-36/S1-38)', () => {
       .post('/api/auth/refresh')
       .send({ refreshToken: loginBody.refreshToken });
     expect(refresh.status).toBe(401);
+    // The revoked family's access token is refused, as after logout.
     const after = await listSessions(app, loginBody.accessToken);
-    expect(after.body.sessions).toHaveLength(0);
+    expect(after.status).toBe(401);
   });
 
   it("cannot revoke another user's session; generic 404 and it keeps working", async () => {

@@ -65,6 +65,50 @@ function createAdminService({
     return user;
   }
 
+  // Checked only after the password, so it reveals nothing to anyone else.
+  function assertActive(user) {
+    if (user.deactivatedAt) {
+      throw new AppError(403, 'This account has been deactivated', 'ACCOUNT_DEACTIVATED');
+    }
+  }
+
+  function supportAccount(user) {
+    return {
+      id: String(userId(user)),
+      name: user.name,
+      email: user.email,
+      twoFactorEnabled: Boolean(user.totpEnabled),
+      createdAt: user.createdAt || null,
+      deactivatedAt: user.deactivatedAt || null,
+    };
+  }
+
+  async function listSupportAccounts() {
+    const users = await userRepository.listByRole('platform_support');
+    return { accounts: users.map(supportAccount) };
+  }
+
+  // RA-09: deactivating ends the account's sessions immediately. Raising
+  // tokenVersion rejects every access, refresh and enrolment token already issued.
+  async function deactivateSupportAccount(id, actor = {}) {
+    if (!actor || actor.role !== 'super_admin') {
+      throw new AppError(403, 'You do not have permission to do this', 'FORBIDDEN');
+    }
+    const user = id ? await userRepository.findById(id) : null;
+    if (!user || user.role !== 'platform_support') {
+      throw new AppError(404, 'Support account not found', 'SUPPORT_ACCOUNT_NOT_FOUND');
+    }
+    if (user.deactivatedAt) {
+      throw new AppError(409, 'This account is already deactivated', 'ALREADY_DEACTIVATED');
+    }
+    const updated = await userRepository.update(userId(user), {
+      deactivatedAt: now(),
+      tokenVersion: (user.tokenVersion || 0) + 1,
+    });
+    await authService.endSessionsForUser(userId(user));
+    return { ...supportAccount({ ...user, ...updated }), status: 'deactivated' };
+  }
+
   async function adminLogin(input = {}, meta = {}) {
     const email = String(input.email || '')
       .trim()
@@ -84,6 +128,7 @@ function createAdminService({
     if (!ADMIN_ROLES.includes(user.role)) {
       throw new AppError(403, 'You do not have access to this resource', 'FORBIDDEN');
     }
+    assertActive(user);
 
     if (!user.totpEnabled) {
       // No session is issued until 2FA is enrolled and verified. The
@@ -258,6 +303,7 @@ function createAdminService({
       fail();
       throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
     }
+    assertActive(user);
     if (!user.totpEnabled || !user.totpSecretEncrypted) {
       attempts.recordSuccess(email, meta.ip);
       return {
@@ -303,6 +349,8 @@ function createAdminService({
   return {
     adminLogin,
     supportLogin,
+    listSupportAccounts,
+    deactivateSupportAccount,
     enrolTotp,
     verifyTotpEnrolment,
     userRepository,

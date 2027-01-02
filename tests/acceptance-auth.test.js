@@ -119,8 +119,21 @@ const registerBody = {
 
 // Callback contract (RA-03 secure redirect): 302 to the frontend with a
 // one-time ?code= (exchanged for tokens) or ?error=<code>; never JSON/tokens.
+// A brand-new registration is sent to the login page (RA-03). This follows that
+// redirect and then signs in with Google again, as the merchant would.
+async function signedTermsUrl(app, callbackUrl) {
+  if (callbackUrl.includes('state=')) return callbackUrl;
+  const start = await request(app).get('/api/auth/google?termsAccepted=true');
+  const state = new URL(start.headers.location).searchParams.get('state');
+  return `${callbackUrl}&state=${state}`;
+}
+
 async function googleSignIn(app, callbackUrl) {
-  const callback = await request(app).get(callbackUrl);
+  const url_ = await signedTermsUrl(app, callbackUrl);
+  let callback = await request(app).get(url_);
+  if (String(callback.headers.location).endsWith('/login?registered=google')) {
+    callback = await request(app).get(url_);
+  }
   expect(callback.status).toBe(302);
   const url = new URL(callback.headers.location);
   expect(url.origin + url.pathname).toBe('https://app.example.com/auth/google/callback');
