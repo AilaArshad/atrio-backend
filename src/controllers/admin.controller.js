@@ -116,6 +116,22 @@ function createAdminController(adminService, authService) {
     }
   }
 
+  async function listSupportAccounts(req, res, next) {
+    try {
+      res.status(200).json(await adminService.listSupportAccounts());
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function deactivateSupportAccount(req, res, next) {
+    try {
+      res.status(200).json(await adminService.deactivateSupportAccount(req.params.id, req.user));
+    } catch (err) {
+      next(err);
+    }
+  }
+
   // Behind requireAuth + requireRole(admin) + requireTwoFactorVerified;
   // proves merchant tokens and non-2FA tokens are refused on admin routes.
   async function me(req, res) {
@@ -131,6 +147,8 @@ function createAdminController(adminService, authService) {
     listPendingSupportInvites,
     resendSupportInvite,
     revokeSupportInvite,
+    listSupportAccounts,
+    deactivateSupportAccount,
     status,
     suspendStore,
     updatePlan,

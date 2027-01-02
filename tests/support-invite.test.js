@@ -31,6 +31,9 @@ function fakeRepository() {
     async findById(id) {
       return [...users.values()].find((u) => String(u._id) === String(id)) || null;
     },
+    async listByRole(role) {
+      return [...users.values()].filter((u) => u.role === role);
+    },
     async update(id, data) {
       const user = [...users.values()].find((u) => String(u._id) === String(id));
       if (user) Object.assign(user, data);
@@ -102,6 +105,8 @@ function testApp() {
   });
   return {
     app: createApp({ authService, userRepository: repo }),
+    authService,
+    support,
     repo,
     invites,
     sent,
@@ -472,5 +477,55 @@ describe('Support invite + mandatory TOTP (S1-44..S1-47)', { timeout: 30000 }, (
     expect(otpauthUri({ secret, account: 'a@b.com', issuer: 'Atrio' })).toContain(
       `secret=${secret}`,
     );
+  });
+});
+
+describe('Support account deactivation (RA-09)', { timeout: 30000 }, () => {
+  const bearer = (token) => ({ Authorization: `Bearer ${token}` });
+  const deactivate = (app, token, id) =>
+    request(app).post(`/api/admin/support/accounts/${id}/deactivate`).set(bearer(token));
+
+  it('lists support accounts for the super admin only, without secrets', async () => {
+    const { app, tokens } = testApp();
+    const res = await request(app).get('/api/admin/support/accounts').set(bearer(tokens.admin));
+    expect(res.status).toBe(200);
+    expect(res.body.accounts.map((a) => a.email)).toEqual(['support@example.com']);
+    expect(JSON.stringify(res.body)).not.toContain('passwordHash');
+    for (const token of [tokens.merchant, tokens.support]) {
+      const refused = await request(app).get('/api/admin/support/accounts').set(bearer(token));
+      expect(refused.status).toBe(403);
+    }
+  });
+
+  it('ends the sessions at once and refuses later sign-ins', async () => {
+    const { app, tokens, authService, support } = testApp();
+    const session = await authService.signIn(support, {}, { twoFactorVerified: true });
+    const status = () => request(app).get('/api/admin/status').set(bearer(session.accessToken));
+    expect((await status()).status).toBe(200);
+
+    const res = await deactivate(app, tokens.admin, 'support-1');
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('deactivated');
+    expect((await status()).status).toBe(401);
+    const refreshed = await request(app)
+      .post('/api/auth/refresh')
+      .send({ refreshToken: session.refreshToken });
+    expect(refreshed.status).toBe(401);
+    for (const path of ['/api/admin/auth/login', '/api/admin/auth/support-login']) {
+      const login = await request(app)
+        .post(path)
+        .send({ email: 'support@example.com', password: 'correct-horse-42' });
+      expect(login.status).toBe(403);
+      expect(login.body.error.code).toBe('ACCOUNT_DEACTIVATED');
+    }
+  });
+
+  it('refuses other roles, unknown ids, repeats and non-super-admins', async () => {
+    const { app, tokens } = testApp();
+    expect((await deactivate(app, tokens.admin, 'merchant-1')).status).toBe(404);
+    expect((await deactivate(app, tokens.admin, 'nobody')).status).toBe(404);
+    expect((await deactivate(app, tokens.support, 'support-1')).status).toBe(403);
+    expect((await deactivate(app, tokens.admin, 'support-1')).status).toBe(200);
+    expect((await deactivate(app, tokens.admin, 'support-1')).status).toBe(409);
   });
 });

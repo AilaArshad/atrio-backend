@@ -46,6 +46,9 @@ function createMongooseUserRepository(model = User) {
     async findByRole(role) {
       return model.findOne({ role }).lean();
     },
+    async listByRole(role) {
+      return model.find({ role }).sort({ createdAt: -1 }).lean();
+    },
     async findByGoogleId(googleId) {
       return model.findOne({ googleId }).lean();
     },

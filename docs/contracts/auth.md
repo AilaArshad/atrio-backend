@@ -727,3 +727,15 @@ super_admin) until the AD epic, behind these same guards.
 - Two refresh calls with the same token at the same moment: one rotates, the
   other gets `409 REFRESH_IN_PROGRESS` and should retry with the new stored
   token. A replay after rotation has finished still revokes the family.
+
+## Support accounts (RA-09)
+
+Both endpoints: `super_admin` only, 2FA-verified session.
+
+- `GET /api/admin/support/accounts` returns `200 { accounts: [{ id, name, email,
+twoFactorEnabled, createdAt, deactivatedAt }] }`.
+- `POST /api/admin/support/accounts/:id/deactivate` returns `200` with the
+  account and `status: "deactivated"`. Its sessions and every token already
+  issued stop working at once, and later sign-ins get
+  `403 ACCOUNT_DEACTIVATED`. `404 SUPPORT_ACCOUNT_NOT_FOUND` for any account
+  that is not a support account; `409 ALREADY_DEACTIVATED`.

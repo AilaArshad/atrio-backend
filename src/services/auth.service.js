@@ -507,6 +507,14 @@ function createAuthService({
   // session is the one the access token was issued for; matching by family
   // keeps the flag correct even if the token predates the latest rotation.
   // Never exposes the refresh token hash or other users' sessions.
+  async function endSessionsForUser(userId) {
+    await sessions.revokeAllForUser(userId, {
+      revoked: true,
+      revokedAt: now(),
+      revokedReason: 'session_revoked',
+    });
+  }
+
   async function listSessions({ userId, sessionId, familyId } = {}) {
     const active = sessions.listActiveForUser
       ? await sessions.listActiveForUser(userId, now())
@@ -1045,6 +1053,7 @@ function createAuthService({
     refresh,
     logout,
     listSessions,
+    endSessionsForUser,
     revokeSession,
     verifyEmail,
     resendVerification,

@@ -46,6 +46,8 @@ const userSchema = new mongoose.Schema(
     // Incremented on password reset so tokens issued before the reset are
     // rejected (all sessions signed out).
     tokenVersion: { type: Number, default: 0 },
+    // RA-09: set when a Super Admin deactivates a support account.
+    deactivatedAt: { type: Date, default: null },
     // TOTP 2FA (S1-54), mandatory for super_admin/platform_support. The
     // secret is stored only AES-256-GCM-encrypted (see totp.service.js);
     // the pending secret holds an enrolment that has not been verified yet.
