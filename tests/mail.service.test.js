@@ -192,7 +192,9 @@ describe('Mail service interface (S1-7)', () => {
         '<img src="https://app.example.com/assets/atrio-logo.png" width="160" alt="Atrio"',
       );
       expect(body.htmlContent).not.toContain('<svg');
-      expect(body.htmlContent).toContain('#9E2A2B');
+      expect(body.htmlContent).toContain('#5f7d63');
+      expect(body.htmlContent).not.toContain('#9E2A2B');
+      expect(body.htmlContent).toContain('prefers-color-scheme:dark');
       expect(body.htmlContent).toContain('Team Atrio');
       expect(body.htmlContent).toContain('AI E-Commerce Store Builder');
       expect(body.htmlContent).not.toContain('<script>alert(1)</script>');
